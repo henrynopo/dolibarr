@@ -6,6 +6,19 @@ Note: entries before 2.0.0 are a retroactive reconstruction from git history
 first version managed through this file.
 
 2.3.6 (unreleased)
+- Core patch: sly24.0-scripts-cron-layout.patch — 新增（补丁系列第 19 个）。原
+  scripts/cron/cron_run_jobs.php 硬编码 require_once $path."../../htdocs/master.inc.php"
+  （上游仓库结构：web 根在 htdocs/ 子目录）。生产 slyfood.com 是 flat docroot 部署
+  （DOL_DOCUMENT_ROOT=/home/slyfoodc/public_html/dolibarr，master.inc.php 直接在根下），
+  CLI cron 每 5 分钟 Fatal: Failed opening required
+  .../scripts/cron/../../htdocs/master.inc.php，整个调度器起不来。
+  改为先探测再 require：先试 ../../htdocs/master.inc.php，再试 ../../master.inc.php，
+  两者都没有则打印两条候选路径并 exit(1)，不再猜引导文件。
+  注意 DOL_DOCUMENT_ROOT 在该行尚不可用——它由 master.inc.php → filefunc.inc.php
+  定义（filefunc.inc.php:299），先用它会变成先有鸡还是先有蛋（PHP 8 直接
+  Undefined constant fatal）。四种布局 dry-run 通过（官方仓库版 / flat docroot /
+  脚本落在 docroot 内 / 全缺失时报错退出），php -l 通过，反向 dry-run 确认可干净
+  应用到官方 24.0.1。见 APPLY-ON-24.md §2 #9b。
 - Core patch: sly24.0-core.patch dol_eval_standard() — TRUE root cause fix for
   the persistent "Undefined array key options_atd/ata" warnings. Computed
   formulas evaluate against the PAGE-GLOBAL $object (see 'global $object' in

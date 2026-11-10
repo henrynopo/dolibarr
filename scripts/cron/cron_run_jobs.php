@@ -61,7 +61,18 @@ if (substr($sapi_type, 0, 3) == 'cgi') {
 	exit(1);
 }
 
-require_once $path."../../htdocs/master.inc.php";
+// The official layout puts the web root in an 'htdocs' subdirectory, so the
+// bootstrap file sits at <root>/htdocs/master.inc.php. Installations that
+// serve the htdocs content directly at the document root have it at
+// <root>/master.inc.php instead. Probe both so this script runs on both.
+if (file_exists($path."../../htdocs/master.inc.php")) {
+	require_once $path."../../htdocs/master.inc.php";
+} elseif (file_exists($path."../../master.inc.php")) {
+	require_once $path."../../master.inc.php";
+} else {
+	print "Error: cannot find master.inc.php (looked for ".$path."../../htdocs/master.inc.php and ".$path."../../master.inc.php)\n";
+	exit(1);
+}
 /**
  * @var Conf $conf
  * @var DoliDB $db

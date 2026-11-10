@@ -115,6 +115,9 @@ git apply --ignore-whitespace htdocs/custom/slycustom/patches/sly24.0-api.patch
 # 9. Misc/Cron（cron 预筛选 processing=0、delivery/don 小改动）
 git apply --ignore-whitespace htdocs/custom/slycustom/patches/sly24.0-misc-cron-other.patch
 
+# 9b. scripts/ CLI cron 引导路径（flat docroot 布局：<root>/master.inc.php）
+git apply --ignore-whitespace htdocs/custom/slycustom/patches/sly24.0-scripts-cron-layout.patch
+
 # 10. 其它模块（adherents/contact/contrat/loan 多阶段还款/salaries/societe capital_currency/supplier_proposal/expedition/install/theme）
 git apply --ignore-whitespace htdocs/custom/slycustom/patches/sly24.0-other-modules.patch
 
@@ -153,7 +156,7 @@ git apply --ignore-whitespace htdocs/custom/slycustom/patches/sly24.0-slycustom-
 
 ## 三、Hook 化与官方吸收分析（哪些 patch 可以不打、哪些永远无法 hook）
 
-**结论：24 版 18 个 patch 中，仅 2 个纯 hook 服务型 patch 已被官方吸收淘汰；其余定制分三类——(A) 无法 hook 化（Dolibarr 无对应 hook 点，必须 patch）；(B) 理论可 hook 化但代价大于收益；(C) 已被 v24 官方原生实现。**
+**结论：24 版 19 个 patch 中，仅 2 个纯 hook 服务型 patch 已被官方吸收淘汰；其余定制分三类——(A) 无法 hook 化（Dolibarr 无对应 hook 点，必须 patch）；(B) 理论可 hook 化但代价大于收益；(C) 已被 v24 官方原生实现。**
 
 ### A. 无法 hook 化（必须保留 core patch）
 
@@ -166,6 +169,7 @@ git apply --ignore-whitespace htdocs/custom/slycustom/patches/sly24.0-slycustom-
 | `compta/commande/fourn/comm` 各 linkedobject 多币种 | `linkedobjectblock` 渲染（tpl + CommonObject）在 v24 **仍无 hook 点**（实测：v24 `commonobject.class.php` 已无 `showLinkToObjectBlock`，tpl 直接 include；页面 10 个 executeHooks 均为标准页面级 hook） |
 | facture card 的 `$effective_resteapayer` 多币种已付判定 | 影响「Classify paid」按钮出现与否的状态机，在卡片主逻辑内 |
 | `sly24.0-misc-cron-other.patch` | cron 卡片/列表行为，无 hook |
+| `sly24.0-scripts-cron-layout.patch` | CLI 脚本入口（`scripts/cron/cron_run_jobs.php`）的引导文件定位，脚本入口无 hook |
 | `sly24.0-commande.patch` 的 addline 外币折算 | `card.php` addline 主流程变量推导，无 hook |
 | `sly24.0-langs.patch` | core 语言键覆盖，无 hook（模块 langs 可覆盖同名键但加载时序不可靠） |
 | admin / api / bank-treso / 列表列位置 | 自定义页面布局与 bootstrap 阶段行为，无 hook 点 |

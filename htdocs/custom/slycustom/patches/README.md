@@ -6,7 +6,7 @@ SLY 定制相对官方 Dolibarr 的 core 层修改，按目标版本拆成补丁
 
 | 内容 | 说明 |
 |---|---|
-| `sly24.0-*.patch`（17 个） | **当前系列**：针对官方 24.0.1。应用顺序、淘汰清单、hook 化分析、冲突裁决与静默丢失补回记录见 [APPLY-ON-24.md](APPLY-ON-24.md)。由 `gen_sly24_patches.sh` 从定制工作树 `git diff 24.0.1` 生成分模块导出 |
+| `sly24.0-*.patch`（18 个） | **当前系列**：针对官方 24.0.1。应用顺序、淘汰清单、hook 化分析、冲突裁决与静默丢失补回记录见 [APPLY-ON-24.md](APPLY-ON-24.md)。由 `gen_sly24_patches.sh` 从定制工作树 `git diff 24.0.1` 生成分模块导出 |
 | `archive/` | **14.0 / 22.0 历史补丁**（sly14.0-* + sly22.0-* 全套、APPLY-ON-22.md、gen_sly22_patches.sh、original_orderstatus_14.0.php、ref-expedition-*.diff、若干一次性 extrafields 修复 SQL）。仅供考古，不再维护、不要应用 |
 | `PATCHES-BY-MODULE.md` | 按功能模块索引 14.0/22.0 补丁对应关系与迁移缺口（14→22 时代文档，背景参考） |
 | `gen_sly24_patches.sh` | 当前系列的再生成脚本（在含定制的源码树内跑） |

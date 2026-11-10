@@ -27,6 +27,9 @@ git diff "$BASE" -- htdocs/comm/remx.php > "$PATCHDIR/sly24.0-remx.patch" || tru
 git diff "$BASE" -- htdocs/admin/ > "$PATCHDIR/sly24.0-admin.patch" || true
 git diff "$BASE" -- htdocs/api/ > "$PATCHDIR/sly24.0-api.patch" || true
 git diff "$BASE" -- htdocs/cron/ htdocs/delivery/ htdocs/don/ htdocs/public/cron/ htdocs/conf/ > "$PATCHDIR/sly24.0-misc-cron-other.patch" || true
+
+# scripts/ CLI cron bootstrap path (flat docroot layout: <root>/master.inc.php)
+git diff "$BASE" -- scripts/cron/ > "$PATCHDIR/sly24.0-scripts-cron-layout.patch" || true
 git diff "$BASE" -- htdocs/adherents/ htdocs/contact/ htdocs/contrat/ htdocs/loan/ htdocs/salaries/ htdocs/societe/ htdocs/supplier_proposal/ htdocs/expedition/ htdocs/install/ htdocs/theme/ > "$PATCHDIR/sly24.0-other-modules.patch" || true
 git diff "$BASE" -- htdocs/compta/bank/treso.php > "$PATCHDIR/sly24.0-bank-treso.patch" || true
 git diff "$BASE" -- htdocs/compta/facture/list.php > "$PATCHDIR/sly24.0-invoice-list-source-order-position.patch" || true
