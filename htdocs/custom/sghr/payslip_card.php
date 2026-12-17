@@ -16,6 +16,9 @@ if (!$res && file_exists("../../../main.inc.php")) { $res = @include '../../../m
 if (!$res) { die('Cannot load Dolibarr main.inc.php'); }
 
 require_once DOL_DOCUMENT_ROOT.'/core/class/html.form.class.php';
+// dolibarr_set_const() lives in admin.lib.php, which main.inc.php does not load.
+// Needed below to auto-save SGHR_DEFAULT_PAYMENT_DAY after a payslip is computed.
+require_once DOL_DOCUMENT_ROOT.'/core/lib/admin.lib.php';
 dol_include_once('sghr/class/payrollcalc.class.php');
 dol_include_once('sghr/class/employee.class.php');
 dol_include_once('sghr/class/payrollrecord.class.php');
