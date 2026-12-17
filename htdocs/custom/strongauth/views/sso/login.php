@@ -3,16 +3,19 @@
  *
  * SSO login controller — entry point.
  *
- * URL: /custom/strongauth/views/sso/login.php?provider=entra
+ * URL: /custom/strongauth/views/sso/login.php?provider=entra&entity=2
  *
  * Steps:
- *   1. Look up the requested provider (must be configured)
- *   2. Generate state + nonce + PKCE, persist challenge row
- *   3. Redirect browser to the IdP's authorization endpoint
+ *   1. Resolve + validate the target entity (multicompany combobox value)
+ *   2. Look up the requested provider IN THAT ENTITY (must be configured)
+ *   3. Generate state + nonce + PKCE, persist challenge row (entity pinned)
+ *   4. Redirect browser to the IdP's authorization endpoint
  *
  * This endpoint is reached from the login page's SSO buttons, i.e. by
  * anonymous visitors — NOLOGIN keeps main.inc.php from bouncing them back
- * to the login form before the IdP redirect can happen.
+ * to the login form before the IdP redirect can happen. Because the request
+ * is anonymous, $conf->entity is the default entity and MUST NOT be used to
+ * pick the IdP: the entity comes from the URL and is validated here.
  */
 
 if (!defined('NOLOGIN')) {
@@ -35,10 +38,24 @@ if ($providerId === '') {
     exit('Missing provider parameter');
 }
 
-$provider = StrongAuth_ProviderRegistry::get($providerId);
+// Upgrade path: the challenge row carries the entity across the IdP round
+// trip; make sure the column exists before anything is written to it.
+StrongAuth_Entity::ensureChallengeEntityColumn();
+
+// Entity chosen in the multicompany combobox (or forced by the login page
+// hook). Invalid / inactive entities fall back to the current one, so a
+// forged parameter can never select a non-existing company.
+$entity = StrongAuth_Entity::resolve((int) GETPOSTINT('entity'));
+
+// Run on the constants of that entity (per-company policy, issuer, ...).
+// master.inc.php only switches $conf->entity from the URL when 'loginfunction'
+// is present, and never when a stale $_SESSION['dol_entity'] exists.
+StrongAuth_Entity::adoptConsts($entity);
+
+$provider = StrongAuth_ProviderRegistry::get($providerId, $entity);
 if ($provider === null) {
     http_response_code(404);
-    exit('Provider not configured');
+    exit('Provider not configured for this company');
 }
 
 // Optional login_hint (e.g. the email the user typed on the login page).

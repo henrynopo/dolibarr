@@ -48,64 +48,73 @@ if ($action === 'save') {
         $rowid        = (int) GETPOST('rowid', 'int');
         $label        = GETPOST('label', 'nohtml');
         $clientId     = GETPOST('client_id', 'alphanohtml');
-        $clientSecret = GETPOST('client_secret', 'alphanohtml');      // plaintext from form
+        $clientSecret = trim((string) GETPOST('client_secret', 'password'));   // plaintext from form, never altered
         $issuer       = GETPOST('issuer', 'alphanohtml');
         $tenantId     = GETPOST('tenant_id', 'alphanohtml');
         $scopes       = GETPOST('scopes', 'alphanohtml') ?: 'openid email profile';
         $enabled      = GETPOSTINT('enabled') ? 1 : 0;
         $autoProvision= GETPOSTINT('auto_provision') ? 1 : 0;
 
-        $secretEnc = '';
-        if ($clientSecret !== '') {
-            $secretEnc = StrongAuth_Crypto::encrypt($clientSecret);
-        }
+        // Entra secret VALUES are ~40 random characters; a bare GUID is always
+        // the Secret ID column, which Microsoft rejects with AADSTS7000215.
+        $looksLikeSecretId = ($provider === 'entra')
+            && preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i', $clientSecret);
 
-        $now = $db->idate(gmdate('Y-m-d H:i:s'));
-        if ($rowid > 0) {
-            // Update. Only re-encrypt if a new value was provided.
-            $sets = array(
-                "label = '".$db->escape($label)."'",
-                "client_id = '".$db->escape($clientId)."'",
-                "issuer = '".$db->escape($issuer)."'",
-                "tenant_id = '".$db->escape($tenantId)."'",
-                "scopes = '".$db->escape($scopes)."'",
-                "enabled = ".(int) $enabled,
-                "auto_provision = ".(int) $autoProvision,
-                "updated_at = '".$now."'",
-            );
-            if ($secretEnc !== '')     { $sets[] = "client_secret_enc = '".$db->escape($secretEnc)."'"; }
-            $sql = "UPDATE ".MAIN_DB_PREFIX."strongauth_idp_config SET ".implode(', ', $sets)
-                 . " WHERE rowid = ".(int) $rowid
-                 . " AND entity = ".(int) $conf->entity;
-            $db->query($sql);
+        if ($looksLikeSecretId) {
+            setEventMessage($langs->trans('StrongAuthIdpSecretLooksLikeId'), 'errors');
         } else {
-            $sql = "INSERT INTO ".MAIN_DB_PREFIX."strongauth_idp_config"
-                 . " (provider, label, client_id, client_secret_enc, issuer, tenant_id,"
-                 . "  scopes, enabled, auto_provision, created_at, updated_at, entity)"
-                 . " VALUES ("
-                 ."'".$db->escape($provider)."',"
-                 ."'".$db->escape($label)."',"
-                 ."'".$db->escape($clientId)."',"
-                 ."'".$db->escape($secretEnc)."',"
-                 ."'".$db->escape($issuer)."',"
-                 ."'".$db->escape($tenantId)."',"
-                 ."'".$db->escape($scopes)."',"
-                 .(int) $enabled.","
-                 .(int) $autoProvision.","
-                 ."'".$now."',"
-                 ."'".$now."',"
-                 .(int) $conf->entity.")";
-            $db->query($sql);
-        }
-        setEventMessage($langs->trans('StrongAuthIdpSaved'));
+            $secretEnc = '';
+            if ($clientSecret !== '') {
+                $secretEnc = StrongAuth_Crypto::encrypt($clientSecret);
+            }
 
-        // Corporate deployments must pin a dedicated tenant: with 'common' or
-        // 'consumers' any personal Microsoft account can reach the app and
-        // email linking trusts whatever the IdP asserts.
-        if ($provider === 'entra') {
-            $tenantWarn = trim($tenantId);
-            if ($tenantWarn === '' || in_array(strtolower($tenantWarn), array('common', 'consumers', 'organizations'), true)) {
-                setEventMessage($langs->trans('StrongAuthIdpWarnTenant'), 'warnings');
+            $now = $db->idate(gmdate('Y-m-d H:i:s'));
+            if ($rowid > 0) {
+                // Update. Only re-encrypt if a new value was provided.
+                $sets = array(
+                    "label = '".$db->escape($label)."'",
+                    "client_id = '".$db->escape($clientId)."'",
+                    "issuer = '".$db->escape($issuer)."'",
+                    "tenant_id = '".$db->escape($tenantId)."'",
+                    "scopes = '".$db->escape($scopes)."'",
+                    "enabled = ".(int) $enabled,
+                    "auto_provision = ".(int) $autoProvision,
+                    "updated_at = '".$now."'",
+                );
+                if ($secretEnc !== '')     { $sets[] = "client_secret_enc = '".$db->escape($secretEnc)."'"; }
+                $sql = "UPDATE ".MAIN_DB_PREFIX."strongauth_idp_config SET ".implode(', ', $sets)
+                     . " WHERE rowid = ".(int) $rowid
+                     . " AND entity = ".(int) $conf->entity;
+                $db->query($sql);
+            } else {
+                $sql = "INSERT INTO ".MAIN_DB_PREFIX."strongauth_idp_config"
+                     . " (provider, label, client_id, client_secret_enc, issuer, tenant_id,"
+                     . "  scopes, enabled, auto_provision, created_at, updated_at, entity)"
+                     . " VALUES ("
+                     ."'".$db->escape($provider)."',"
+                     ."'".$db->escape($label)."',"
+                     ."'".$db->escape($clientId)."',"
+                     ."'".$db->escape($secretEnc)."',"
+                     ."'".$db->escape($issuer)."',"
+                     ."'".$db->escape($tenantId)."',"
+                     ."'".$db->escape($scopes)."',"
+                     .(int) $enabled.","
+                     .(int) $autoProvision.","
+                     ."'".$now."',"
+                     ."'".$now."',"
+                     .(int) $conf->entity.")";
+                $db->query($sql);
+            }
+            setEventMessage($langs->trans('StrongAuthIdpSaved'));
+
+            // Corporate deployments must pin a dedicated tenant: with 'common' or
+            // 'consumers' any personal Microsoft account can reach the app and
+            // email linking trusts whatever the IdP asserts.
+            if ($provider === 'entra') {
+                $tenantWarn = trim($tenantId);
+                if ($tenantWarn === '' || in_array(strtolower($tenantWarn), array('common', 'consumers', 'organizations'), true)) {
+                    setEventMessage($langs->trans('StrongAuthIdpWarnTenant'), 'warnings');
+                }
             }
         }
     }
@@ -145,6 +154,40 @@ if ($action === 'test') {
             }
             $doc = $client->discovery($issuer);
             setEventMessage($langs->trans('StrongAuthIdpTestOk', $doc['issuer'] ?? $issuer, $doc['authorization_endpoint'] ?? '?'), 'mesgs');
+
+            // The discovery document is public: it says nothing about the
+            // credentials. For Entra, also ask the token endpoint for an
+            // app-only token — Microsoft checks the client ID + secret before
+            // anything else, so the answer tells the administrator whether the
+            // STORED secret is valid without a full sign-in attempt.
+            if ($cfg['provider'] === 'entra' && !empty($doc['token_endpoint'])) {
+                $secret = !empty($cfg['client_secret_enc']) ? StrongAuth_Crypto::decrypt($cfg['client_secret_enc']) : null;
+                if ($secret === null || $secret === '') {
+                    setEventMessage($langs->trans('StrongAuthIdpTestNoSecret'), 'errors');
+                } else {
+                    try {
+                        $client->httpPostForm($doc['token_endpoint'], array(
+                            'grant_type'    => 'client_credentials',
+                            'client_id'     => $cfg['client_id'],
+                            'client_secret' => $secret,
+                            'scope'         => 'https://graph.microsoft.com/.default',
+                        ));
+                        setEventMessage($langs->trans('StrongAuthIdpTestSecretOk'), 'mesgs');
+                    } catch (Throwable $e) {
+                        $err = $e->getMessage();
+                        if (strpos($err, 'AADSTS7000215') !== false || strpos($err, 'AADSTS7000222') !== false) {
+                            // Invalid / expired client secret
+                            setEventMessage($langs->trans('StrongAuthIdpTestSecretInvalid', $err), 'errors');
+                        } elseif (strpos($err, 'AADSTS700016') !== false) {
+                            // Application (client) ID unknown in this tenant
+                            setEventMessage($langs->trans('StrongAuthIdpTestAppNotFound', $err), 'errors');
+                        } else {
+                            // Credentials accepted, token refused (e.g. consent)
+                            setEventMessage($langs->trans('StrongAuthIdpTestSecretOther', $err), 'warnings');
+                        }
+                    }
+                }
+            }
         } catch (Throwable $e) {
             setEventMessage($langs->trans('StrongAuthIdpTestFailed', $e->getMessage()), 'errors');
         }
@@ -160,6 +203,15 @@ $form = new Form($db);
 
 $linkback = '<a href="'.DOL_URL_ROOT.'/admin/modules.php?restore_lastsearch_values=1">'.$langs->trans("BackToModuleList").'</a>';
 print load_fiche_titre($langs->trans('StrongAuthIdpSetupTitle'), $linkback, 'title_setup');
+
+// Multicompany: every row on this page belongs to the CURRENT company only.
+// Say so explicitly — configuring "the other" company here is the classic
+// mistake, and the page looks identical in every entity.
+if (isModEnabled('multicompany')) {
+    $currentEntity = (int) $conf->entity;
+    $currentEntityLabel = StrongAuth_Entity::label($currentEntity);
+    print '<div class="warning">'.dol_escape_htmltag($langs->trans('StrongAuthIdpEntityNotice', $currentEntityLabel !== '' ? $currentEntityLabel : '#'.$currentEntity, $currentEntity)).'</div>';
+}
 
 $head = array();
 $h = 0;

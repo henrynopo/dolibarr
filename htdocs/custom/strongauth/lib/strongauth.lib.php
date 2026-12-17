@@ -27,7 +27,7 @@ if (!defined('STRONGAUTH_MODULE_DOCUMENT_ROOT')) {
 // admin/setup.php and by temporary diagnostics probes; proves which code
 // version the web server is actually executing (file-sync / OPcache checks).
 if (!defined('STRONGAUTH_CODE_REV')) {
-    define('STRONGAUTH_CODE_REV', '2026-09-21-r5');
+    define('STRONGAUTH_CODE_REV', '2026-12-17-r8');
 }
 
 // Third-party dependencies (robthree/twofactorauth, firebase/php-jwt,
@@ -44,6 +44,7 @@ require_once __DIR__.'/../class/factor/FactorInterface.php';
 
 // Core helpers.
 require_once __DIR__.'/../class/StrongAuth_Crypto.class.php';
+require_once __DIR__.'/../class/StrongAuth_Entity.class.php';
 require_once __DIR__.'/../class/StrongAuth_Audit.class.php';
 require_once __DIR__.'/../class/StrongAuth_Lockout.class.php';
 require_once __DIR__.'/../class/StrongAuth_DeviceTrust.class.php';

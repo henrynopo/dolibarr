@@ -44,6 +44,7 @@ additionally requires `strongauth->reset`.
 | `STRONGAUTH_DEVICE_TRUST_LOCAL` | 0 | Allow the "trust this device 30 days" checkbox (local-password path only; never for SSO) |
 | `STRONGAUTH_ALLOW_WEBAUTHN` | 0 | Master switch for Passkey (internal users only) |
 | `STRONGAUTH_WEBAUTHN_RPID` | (auto) | WebAuthn relying-party ID override (behind host-rewriting proxies) |
+| `STRONGAUTH_ADMIN_BREAKGLASS` | 1 | Dolibarr admins may sign in with the local password even when their domain is IdP-only. Defaults to ON in every entity, including entities with no row for it |
 
 TOTP parameters (6 digits / 30 s / SHA-256 / ±1 step) are hard-coded and not
 admin-configurable by design.
@@ -106,6 +107,44 @@ factor by logging in through it. Therefore:
   hopping is not possible.
 - TOTP enrollment itself is per entity (users must enroll once per entity
   they use).
+- **Policy constants are per entity.** The module writes its defaults
+  (`STRONGAUTH_*`) in the entity it was enabled from; another entity has no
+  row for them until the setup page is opened and saved there. An unset
+  constant means: no internal domains, 2FA-for-local off, Passkey off, device
+  trust off, lockout 5 / 900 s — the only exception is
+  `STRONGAUTH_ADMIN_BREAKGLASS`, which defaults to ON everywhere so an admin
+  can never be locked out by a missing row.
+
+### SSO with several companies (per-entity IdP)
+
+Each entity has its own IdP configuration (`<prefix>strongauth_idp_config`,
+one row per provider per entity) — typically a separate M365 tenant per
+company. The pre-login pages run before any Dolibarr session exists, so
+`$conf->entity` is the default entity there and is never used to pick the
+IdP. The entity is carried explicitly:
+
+| Step | How the entity travels |
+|---|---|
+| Login page | Only the **selected** company's IdP configuration is read and rendered (one button per provider of that company, each link pinned with `?provider=…&entity=N`). Changing the multicompany combobox reloads the page with `?entity=N&loginfunction=loginfunction`, so the page never shows another company's provider. The handler is bound through jQuery: multicompany renders the combobox with Select2, whose `change` event is jQuery-synthetic and never reaches a native `addEventListener` listener |
+| `views/sso/login.php` | Validates the entity (must be an active `llx_entity` row), loads that entity's constants, builds the provider of that entity, writes the challenge row **with the entity** |
+| IdP round trip | The `redirect_uri` registered in each M365 application is unchanged — the entity sits in `<prefix>strongauth_idp_challenge.entity` |
+| `views/sso/callback.php` | Reads the entity back from the challenge row, reloads that entity's constants, resolves the user in that entity (plus `multicompany::checkRight`), redirects to `index.php?actionlogin=login&…&entity=N&loginfunction=loginfunction` |
+| Password + 2FA / forced enrollment | Every redirect made by the module keeps `entity=N&loginfunction=loginfunction`, and the pending-2FA form carries a hidden `entity` when the combobox is hidden — the code is verified against the company the user selected, not against entity 1 |
+
+`llx_strongauth_idp_challenge.entity` is added automatically (module
+activation and both SSO endpoints run an idempotent `ALTER TABLE`); no manual
+SQL is needed and no M365 application has to be reconfigured.
+
+With the login combobox hidden, give each company its own bookmark:
+`https://<host>/index.php?entity=N&loginfunction=loginfunction`.
+
+The SSO provider setup page (`admin/idp_setup.php`) configures the **current**
+company only and says so at the top. Its **Test** button does more than read
+the discovery document: for Entra it also asks the token endpoint for an
+app-only token, which tells whether the *stored* client secret is accepted
+(Microsoft rejects a wrong or expired secret with `AADSTS7000215`). A secret
+that looks like a GUID is refused on save — that is the Secret ID column, not
+the secret value.
 
 ## Module structure
 
@@ -128,6 +167,8 @@ custom/strongauth/
 │   ├── StrongAuth_DeviceTrust.class.php
 │   ├── StrongAuth_OIDCClient.class.php
 │   ├── StrongAuth_ProviderRegistry.class.php
+│   ├── StrongAuth_Entity.class.php            # multicompany entity resolution (pre-login)
+│   ├── StrongAuth_WebauthnRepo.class.php
 │   ├── factor/FactorInterface.php
 │   ├── factor/Factor_TOTP.class.php
 │   ├── factor/Factor_BackupCode.class.php

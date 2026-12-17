@@ -38,6 +38,21 @@ abstract class Provider_OIDCBase implements ProviderInterface
     }
 
     /**
+     * Entity this provider instance belongs to.
+     *
+     * Taken from the llx_strongauth_idp_config row, NOT from $conf->entity:
+     * the callback runs anonymously, where $conf->entity is the default
+     * entity and would write bindings / sessions into the wrong company.
+     *
+     * @return int
+     */
+    protected function entity(): int
+    {
+        global $conf;
+        return (int) (!empty($this->config['entity']) ? $this->config['entity'] : $conf->entity);
+    }
+
+    /**
      * Subclasses return their provider id ('entra', 'google', ...).
      */
     abstract public function id(): string;
@@ -46,6 +61,19 @@ abstract class Provider_OIDCBase implements ProviderInterface
      * Subclasses return a human label.
      */
     abstract public function label(): string;
+
+    /**
+     * Application (client) ID of this provider configuration.
+     *
+     * Public by nature (it is in the authorization URL); shown on the SSO
+     * error page so an administrator can tell WHICH company's app was used.
+     *
+     * @return string
+     */
+    public function clientId(): string
+    {
+        return (string) ($this->config['client_id'] ?? '');
+    }
 
     /**
      * Subclasses may override the issuer URL (e.g. Entra uses a per-tenant URL).
@@ -128,15 +156,19 @@ abstract class Provider_OIDCBase implements ProviderInterface
             ? substr($context['redirect_after'], 0, 512)
             : DOL_URL_ROOT.'/';
 
+        // The entity is pinned on the challenge row: the IdP only hands back
+        // `state` + `code`, so this is the only place the callback can learn
+        // which company's tenant the flow was started against.
         $sql = "INSERT INTO ".MAIN_DB_PREFIX."strongauth_idp_challenge"
-             . " (state, nonce, pkce_verifier, provider, redirect_after, created_at)"
+             . " (state, nonce, pkce_verifier, provider, redirect_after, created_at, entity)"
              . " VALUES ("
              ."'".$db->escape($state)."',"
              ."'".$db->escape($nonce)."',"
              ."'".$db->escape($verifier)."',"
              ."'".$db->escape($this->id())."',"
              ."'".$db->escape($redirectAfter)."',"
-             ."'".$db->idate(gmdate('Y-m-d H:i:s'))."')";
+             ."'".$db->idate(gmdate('Y-m-d H:i:s'))."',"
+             .(int) $this->entity().")";
         $db->query($sql);
 
         $params = array(
@@ -175,6 +207,7 @@ abstract class Provider_OIDCBase implements ProviderInterface
      *   display_name: string,
      *   session_token: string,       // to be stored in cookie + session
      *   expires_at: int,
+     *   entity: int,                 // entity the flow was started in
      *   claims: array,               // raw claims (for audit log)
      * }
      */
@@ -186,6 +219,14 @@ abstract class Provider_OIDCBase implements ProviderInterface
         $code  = (string) ($params['code']  ?? '');
         if ($state === '' || $code === '') {
             throw new RuntimeException($this->id().': missing state or code');
+        }
+
+        // A stored secret that cannot be decrypted (key rotated, or saved
+        // under another entity's key) would be sent as "no secret" and the IdP
+        // would answer with a misleading error. Checked BEFORE the challenge
+        // is consumed so the flow can be retried after re-entering the secret.
+        if (!empty($this->config['client_secret_enc']) && $this->getClientSecret() === null) {
+            throw new RuntimeException($this->id().': the stored client secret cannot be decrypted with the current key - re-enter it in the SSO provider setup');
         }
 
         // 1. Validate state and consume the challenge row.
@@ -267,7 +308,7 @@ abstract class Provider_OIDCBase implements ProviderInterface
              ."'".$db->escape($acr)."',"
              ."'".$db->idate(gmdate('Y-m-d H:i:s'))."',"
              ."'".$db->idate(gmdate('Y-m-d H:i:s', $expiresAt))."',"
-             .(int) $conf->entity.")";
+             .(int) $this->entity().")";
         $db->query($sql);
 
         StrongAuth_Audit::log(
@@ -276,11 +317,13 @@ abstract class Provider_OIDCBase implements ProviderInterface
             $email,
             StrongAuth_Audit::EVENT_LOGIN_OK,
             $this->id(),
-            'amr='.$amr.',acr='.$acr
+            'amr='.$amr.',acr='.$acr,
+            $this->entity()
         );
 
         return array(
             'fk_user'       => $userId,
+            'entity'        => $this->entity(),
             'subject'       => $subject,
             'issuer'        => $issuer,
             'amr'           => $amr,
@@ -328,18 +371,44 @@ abstract class Provider_OIDCBase implements ProviderInterface
      */
     protected function resolveDolibarrUser(string $email, array $claims): int
     {
-        global $conf, $db;
+        global $db, $mc;
+
+        $entity = $this->entity();
+
+        // Mirror core check_user_password_dolibarr(): in transverse mode the
+        // user rows live in entity 1 and the right to enter $entity is a group
+        // membership checked by multicompany; otherwise the row must belong to
+        // $entity (or be a shared entity-0 superadmin).
+        $lookupEntity = $entity;
+        if (isModEnabled('multicompany') && getDolGlobalString('MULTICOMPANY_TRANSVERSE_MODE')) {
+            $lookupEntity = 1;
+        }
+
         $sql = "SELECT rowid FROM ".MAIN_DB_PREFIX."user"
              . " WHERE email = '".$db->escape($email)."'"
-             . " AND entity IN (0, ".(int) $conf->entity.")";
+             . " AND entity IN (0, ".(int) $lookupEntity.")"
+             . " AND statut = 1"
+             . " ORDER BY entity DESC"
+             . " LIMIT 1";
         $res = $db->query($sql);
-        if ($res && ($obj = $db->fetch_object($res))) {
-            return (int) $obj->rowid;
+        $userId = ($res && ($obj = $db->fetch_object($res))) ? (int) $obj->rowid : 0;
+
+        if ($userId <= 0 && $this->autoProvisionEnabled()) {
+            $userId = $this->autoProvisionUser($email, $claims);
         }
-        if ($this->autoProvisionEnabled()) {
-            return $this->autoProvisionUser($email, $claims);
+        if ($userId <= 0) {
+            return 0;
         }
-        return 0;
+
+        // Same entity gate as a password login: the account must be allowed in
+        // the entity whose IdP just asserted its identity.
+        if (isModEnabled('multicompany') && isset($mc) && is_object($mc) && method_exists($mc, 'checkRight')) {
+            if ($mc->checkRight($userId, (string) $entity) < 0) {
+                dol_syslog($this->id().': user '.$userId.' is not allowed in entity '.$entity, LOG_NOTICE);
+                return 0;
+            }
+        }
+        return $userId;
     }
 
     /**
@@ -348,7 +417,7 @@ abstract class Provider_OIDCBase implements ProviderInterface
      */
     protected function autoProvisionUser(string $email, array $claims): int
     {
-        global $db, $conf;
+        global $db;
         $login = preg_replace('/[^a-z0-9._-]/i', '', explode('@', $email)[0]);
         $login = substr($login, 0, 32);
         // Avoid clashing with existing logins.
@@ -368,7 +437,7 @@ abstract class Provider_OIDCBase implements ProviderInterface
              ."'".$db->escape($placeholder)."',"
              ."0,"
              ."1,"
-             .(int) $conf->entity.","
+             .(int) $this->entity().","
              ."'".$now."')";
         if (!$db->query($sql)) {
             return 0;
@@ -393,7 +462,7 @@ abstract class Provider_OIDCBase implements ProviderInterface
         $sql = "SELECT rowid FROM ".MAIN_DB_PREFIX."strongauth_idp_binding"
              . " WHERE provider = '".$db->escape($this->id())."'"
              . " AND subject = '".$db->escape($subject)."'"
-             . " AND entity = ".(int) $conf->entity;
+             . " AND entity = ".(int) $this->entity();
         $res = $db->query($sql);
         if ($res && $db->num_rows($res) > 0) {
             $obj = $db->fetch_object($res);
@@ -416,7 +485,7 @@ abstract class Provider_OIDCBase implements ProviderInterface
              ."'".$now."',"
              ."'".$now."',"
              ."'".$db->escape(json_encode($claims))."',"
-             .(int) $conf->entity.")";
+             .(int) $this->entity().")";
         $db->query($ins);
     }
 
@@ -428,7 +497,7 @@ abstract class Provider_OIDCBase implements ProviderInterface
      */
     private function consumeChallenge(string $state): ?array
     {
-        global $conf, $db;
+        global $db;
         $sql = "SELECT rowid, nonce, pkce_verifier, redirect_after, provider, created_at, consumed_at"
              . " FROM ".MAIN_DB_PREFIX."strongauth_idp_challenge"
              . " WHERE state = '".$db->escape($state)."' LIMIT 1";

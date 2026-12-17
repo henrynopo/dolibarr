@@ -30,6 +30,13 @@ StrongAuthIdpWarnTenant            =Entra tenant is empty or set to a multi-tena
 StrongAuthIdpDeleted               =Provider deleted.
 StrongAuthIdpTestOk                =Discovery OK. issuer=%s  authz=%s
 StrongAuthIdpTestFailed            =Discovery failed: %s
+StrongAuthIdpTestNoSecret          =No usable client secret is stored for this provider (none entered, or it cannot be decrypted with the current key) — sign-in will fail. Edit the provider and paste the secret again.
+StrongAuthIdpTestSecretOk          =Microsoft accepted the client ID and the stored client secret.
+StrongAuthIdpTestSecretInvalid     =Microsoft rejected the stored client secret (wrong value or expired). In Entra → "Certificates & secrets" → create a new client secret and paste its VALUE (not the Secret ID). Microsoft said: %s
+StrongAuthIdpTestAppNotFound       =Microsoft does not know this Application (client) ID in the configured tenant. Microsoft said: %s
+StrongAuthIdpTestSecretOther       =Microsoft accepted the credentials but did not issue a token (usually a missing permission or consent — this does not block sign-in). Microsoft said: %s
+StrongAuthIdpSecretLooksLikeId     =This looks like the Secret ID (a GUID), not the secret value. Nothing was saved. In Entra → "Certificates & secrets", copy the VALUE column of the secret.
+StrongAuthIdpEntityNotice          =These providers apply to company "%s" (entity %s) only. Switch company in the top bar to configure another one.
 StrongAuthIdpDeleteConfirm         =Delete this provider configuration?
 StrongAuthIdpAddNew                =Add new provider
 StrongAuthIdpEditRow               =Edit provider
@@ -99,6 +106,8 @@ StrongAuthLastUsed                 =Last used
 # SSO callback errors
 StrongAuthSsoFailedTitle           =Sign-in with %s failed
 StrongAuthSsoFailedBody            =The identity provider did not return a valid session. Please try again or contact an administrator.
+StrongAuthSsoErrorCompany          =Company: %s (entity %s)
+StrongAuthSsoErrorClientId         =Application (client) ID: %s
 StrongAuthBackToLogin              =← Back to sign-in
 
 # Admin setup — labels and help

@@ -23,6 +23,13 @@ StrongAuthIdpWarnTenant            =Entra 租户为空或使用了多租户别�
 StrongAuthIdpDeleted               =提供商配置已删除。
 StrongAuthIdpTestOk                =Discovery 成功。issuer=%s  authz=%s
 StrongAuthIdpTestFailed            =Discovery 失败：%s
+StrongAuthIdpTestNoSecret          =该提供商没有可用的客户端密码（未填写，或无法用当前密钥解密）—— 登录必然失败。请编辑该提供商并重新粘贴密码。
+StrongAuthIdpTestSecretOk          =微软已接受客户端 ID 和已保存的客户端密码。
+StrongAuthIdpTestSecretInvalid     =微软拒绝了已保存的客户端密码（值不对或已过期）。请到 Entra →"证书和密码"新建客户端密码，并粘贴其"值"（不是密码 ID）。微软返回：%s
+StrongAuthIdpTestAppNotFound       =微软在所配置的租户中找不到这个应用程序(客户端) ID。微软返回：%s
+StrongAuthIdpTestSecretOther       =微软已接受凭据，但未签发令牌（通常是缺少权限或授权，不影响登录）。微软返回：%s
+StrongAuthIdpSecretLooksLikeId     =这看起来是密码 ID（一串 GUID），而不是密码的值，未保存。请到 Entra →"证书和密码"，复制密码所在行的"值"列。
+StrongAuthIdpEntityNotice          =以下提供商只对"%s"（entity %s）生效。要配置另一家公司，请先在顶部切换公司。
 StrongAuthIdpDeleteConfirm         =确认删除该提供商配置？
 StrongAuthIdpAddNew                =新增提供商
 StrongAuthIdpEditRow               =编辑提供商
@@ -89,6 +96,8 @@ StrongAuthLastUsed                 =最近使用
 
 StrongAuthSsoFailedTitle           =使用 %s 登录失败
 StrongAuthSsoFailedBody            =身份提供商未能返回有效的会话。请重试或联系管理员。
+StrongAuthSsoErrorCompany          =公司：%s（entity %s）
+StrongAuthSsoErrorClientId         =应用程序(客户端) ID：%s
 StrongAuthBackToLogin              =← 返回登录
 
 StrongAuthIssuerNameHelp           =写入 TOTP 二维码的发行方名称（默认：Dolibarr）

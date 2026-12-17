@@ -71,6 +71,15 @@ class ActionsStrongauth
         // ============== 2FA pending: code input + passkey + trust checkbox ==============
         if (!empty($_SESSION['strongauth_pending_2fa_userid'])) {
             $factors = $pendingPath['available_factors'] ?? array();
+            $pendingEntity = StrongAuth_Entity::loginPageEntity();
+
+            // The entity must be posted back with the code. Core strips
+            // ?entity= from the form action, so when the multicompany combobox
+            // is hidden nothing would carry it and the 2FA submit would run on
+            // the constants of the default entity.
+            if (isModEnabled('multicompany') && !getDolGlobalString('MULTICOMPANY_HIDE_LOGIN_COMBOBOX')) {
+                $this->resprints .= '<input type="hidden" name="entity" value="'.(int) $pendingEntity.'" />';
+            }
 
             // The code box renders only when the pending path offers TOTP —
             // a passkey-only user has no authenticator secret, and an empty
@@ -125,7 +134,7 @@ class ActionsStrongauth
         var btn = this, form = btn.closest("form");
         btn.disabled = true;
         try {
-            var r = await fetch("'.dol_escape_js(STRONGAUTH_MODULE_URL_ROOT.'/views/json.php').'", {
+            var r = await fetch("'.dol_escape_js(StrongAuth_Entity::url(STRONGAUTH_MODULE_URL_ROOT.'/views/json.php', $pendingEntity)).'", {
                 method: "POST",
                 credentials: "same-origin",
                 headers: { "Content-Type": "application/json" },
@@ -194,11 +203,24 @@ class ActionsStrongauth
         // The form stays visible whenever we are NOT in first-load state:
         // a pending 2FA code, a submitted username, or no IdP at all.
         if (empty($_POST['username'])) {
-            $providers = StrongAuth_ProviderRegistry::loginPageChoices();
+            // ============== Which company's IdP? ==============
+            // Each entity owns its own IdP configuration (its own M365 tenant).
+            // On this anonymous page $conf->entity is the DEFAULT entity, so the
+            // entity is pinned on every SSO link instead of being guessed.
+            //
+            // Only the SELECTED company is read and rendered: the login page of
+            // OSET must never load (nor show) the IdP of another company. The
+            // multicompany combobox does not reload the page by itself, so a
+            // change of company reloads it with ?entity=N — the server then
+            // renders the buttons of that company only.
+            $selectedEntity = StrongAuth_Entity::loginPageEntity();
+
+            $mcCombobox = isModEnabled('multicompany') && !getDolGlobalString('MULTICOMPANY_HIDE_LOGIN_COMBOBOX');
+
             $buttons = '';
-            foreach ($providers as $id => $provider) {
+            foreach (StrongAuth_ProviderRegistry::loginPageChoices($selectedEntity) as $id => $provider) {
                 if ($id === 'local') { continue; }
-                $url = STRONGAUTH_MODULE_URL_ROOT.'/views/sso/login.php?provider='.urlencode($id);
+                $url  = STRONGAUTH_MODULE_URL_ROOT.'/views/sso/login.php?provider='.urlencode($id).'&entity='.(int) $selectedEntity;
                 $icon = '';
                 if (method_exists($provider, 'iconClass') && $provider->iconClass() !== '') {
                     $icon = '<i class="'.dol_escape_htmltag($provider->iconClass()).'" style="margin-right:10px;"></i>';
@@ -208,9 +230,7 @@ class ActionsStrongauth
             }
 
             if ($buttons !== '') {
-                $ssoFirst = empty($_SESSION['strongauth_pending_2fa_userid']);
-                if ($ssoFirst) {
-                    $this->resprints .= '
+                $this->resprints .= '
 <style>
 .strongauth_hidden { display: none !important; }
 .strongauth_sso_panel { margin: 1em 0; }
@@ -231,25 +251,81 @@ document.addEventListener("DOMContentLoaded", function () {
     });
     hide.forEach(function (el) { el.classList.add("strongauth_hidden"); });
     var t = document.getElementById("strongauth_toggle_pw");
-    if (!t) return;
-    t.addEventListener("click", function (e) {
-        e.preventDefault();
-        hide.forEach(function (el) { el.classList.remove("strongauth_hidden"); });
-        var p = document.querySelector(".strongauth_sso_panel");
-        if (p) { p.style.display = "none"; }
-        t.style.display = "none";
-        var u = document.getElementById("username");
-        if (u) { u.focus(); }
-    });
+    if (t) {
+        t.addEventListener("click", function (e) {
+            e.preventDefault();
+            hide.forEach(function (el) { el.classList.remove("strongauth_hidden"); });
+            var p = document.querySelector(".strongauth_sso_panel");
+            if (p) { p.style.display = "none"; }
+            t.style.display = "none";
+            var u = document.getElementById("username");
+            if (u) { u.focus(); }
+        });
+    }
 });
 </script>';
-                } else {
-                    // Pending 2FA state — keep the form visible, just append buttons.
-                    $this->resprints .= '<div class="strongauth_sso_panel">'.$buttons.'</div>';
-                }
+            }
+
+            // Emitted even when the selected company has no IdP: without it the
+            // user could never switch to a company that has one.
+            if ($mcCombobox) {
+                $this->resprints .= $this->renderEntitySwitchScript();
             }
         }
         return 0;
+    }
+
+    /**
+     * JavaScript that reloads the login page when another company is selected.
+     *
+     * multicompany renders its combobox through ajax_combobox(), i.e. Select2.
+     * Select2 4.0.x signals a new selection with jQuery's synthetic
+     * $element.trigger('change'): jQuery runs its own handlers and then calls
+     * a native method of that name only if one exists — there is none for
+     * 'change' — so a listener registered with addEventListener() never runs
+     * and the page would keep the previous company's SSO buttons. Binding
+     * through jQuery catches the Select2 event and a plain select's native
+     * change alike.
+     *
+     * The reload carries entity + loginfunction, which is what makes
+     * master.inc.php load the constants of the selected company.
+     *
+     * @return string HTML <script> block
+     */
+    private function renderEntitySwitchScript(): string
+    {
+        return <<<'JS'
+<script>
+(function () {
+    function reloadForEntity(value) {
+        if (!value) { return; }
+        var url = window.location.pathname
+            + "?entity=" + encodeURIComponent(value)
+            + "&loginfunction=loginfunction";
+        var back = new URLSearchParams(window.location.search).get("backtopage");
+        if (back) { url += "&backtopage=" + encodeURIComponent(back); }
+        window.location.href = url;
+    }
+    function bind() {
+        if (window.jQuery) {
+            window.jQuery(document).on("change", "#entity", function () {
+                reloadForEntity(this.value);
+            });
+            return;
+        }
+        var sel = document.getElementById("entity");
+        if (sel) {
+            sel.addEventListener("change", function () { reloadForEntity(sel.value); });
+        }
+    }
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", bind);
+    } else {
+        bind();
+    }
+})();
+</script>
+JS;
     }
 
     // =====================================================================
@@ -312,7 +388,7 @@ document.addEventListener("DOMContentLoaded", function () {
         // EXCEPTION (configurable break-glass): with STRONGAUTH_ADMIN_BREAKGLASS
         // on (default), Dolibarr admins may always sign in with the local
         // password — never lock the system's own administrator out.
-        $breakGlassOn = !empty($conf->global->STRONGAUTH_ADMIN_BREAKGLASS);
+        $breakGlassOn = getDolGlobalInt('STRONGAUTH_ADMIN_BREAKGLASS', 1);
         if ($path['primary'] === 'entra' && !( !empty($object->admin) && $breakGlassOn )) {
             $authmode = (string) ($parameters['dol_authmode'] ?? '');
             if ($authmode !== 'strongauth_sso') {
@@ -466,6 +542,7 @@ document.addEventListener("DOMContentLoaded", function () {
         unset($_SESSION['strongauth_pending_2fa_userid']);
         unset($_SESSION['strongauth_pending_path']);
         unset($_SESSION['strongauth_must_enroll_totp']);
+        unset($_SESSION[StrongAuth_Entity::SESSION_KEY]);
         unset($_SESSION['username']);
 
         StrongAuth_Audit::log($this->db, $userId, null,
@@ -549,11 +626,12 @@ document.addEventListener("DOMContentLoaded", function () {
     {
         $this->db->rollback();
         session_reset();
+        $entity = $this->rememberPendingEntity();
         $_SESSION['strongauth_pending_2fa_userid'] = (int) $user->id;
         $_SESSION['strongauth_pending_path']       = $path;
         $_SESSION['username']                      = GETPOST('username', 'alphanohtml');
         $_SESSION['dol_loginmesg']                 = '';
-        header('Location: '.DOL_URL_ROOT.'/index.php');
+        header('Location: '.StrongAuth_Entity::url(DOL_URL_ROOT.'/index.php', $entity));
         exit;
     }
 
@@ -562,10 +640,11 @@ document.addEventListener("DOMContentLoaded", function () {
     {
         $this->db->rollback();
         session_reset();
+        $entity = $this->rememberPendingEntity();
         $_SESSION['strongauth_pending_2fa_userid'] = (int) $user->id;
         $_SESSION['strongauth_2fa_error']          = $errorKey;
         $_SESSION['username']                      = GETPOST('username', 'alphanohtml');
-        header('Location: '.DOL_URL_ROOT.'/index.php');
+        header('Location: '.StrongAuth_Entity::url(DOL_URL_ROOT.'/index.php', $entity));
         exit;
     }
 
@@ -579,8 +658,9 @@ document.addEventListener("DOMContentLoaded", function () {
     {
         $this->db->rollback();
         session_reset();
+        $entity = $this->rememberPendingEntity();
         $_SESSION['strongauth_2fa_error'] = $errorKey;
-        header('Location: '.DOL_URL_ROOT.'/index.php');
+        header('Location: '.StrongAuth_Entity::url(DOL_URL_ROOT.'/index.php', $entity));
         exit;
     }
 
@@ -589,14 +669,33 @@ document.addEventListener("DOMContentLoaded", function () {
     {
         $this->db->rollback();
         session_reset();
+        $entity = $this->rememberPendingEntity();
         $_SESSION['strongauth_must_enroll_totp']   = (int) $user->id;
         $_SESSION['strongauth_pending_2fa_userid'] = (int) $user->id;
         $_SESSION['strongauth_pending_path']       = array(
             'available_factors' => array('totp'),
             'allow_device_trust' => false,
         );
-        header('Location: '.STRONGAUTH_MODULE_URL_ROOT.'/views/factor_enroll.php?step=1');
+        header('Location: '.StrongAuth_Entity::url(STRONGAUTH_MODULE_URL_ROOT.'/views/factor_enroll.php?step=1', $entity));
         exit;
+    }
+
+    /**
+     * Entity of the login that is being aborted, kept for the next (anonymous)
+     * request. $_SESSION['dol_entity'] is dropped on purpose: master.inc.php
+     * gives it priority over the entity in the URL, so a stale value would make
+     * the login page run on another company's constants.
+     *
+     * @return int  Entity the user was logging into
+     */
+    private function rememberPendingEntity(): int
+    {
+        global $conf;
+
+        $entity = (int) $conf->entity;
+        unset($_SESSION['dol_entity']);
+        $_SESSION[StrongAuth_Entity::SESSION_KEY] = $entity;
+        return $entity;
     }
 
     /**

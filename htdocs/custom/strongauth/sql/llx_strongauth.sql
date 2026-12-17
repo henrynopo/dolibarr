@@ -107,6 +107,9 @@ CREATE TABLE IF NOT EXISTS llx_strongauth_lockout (
 ) ENGINE=InnoDB;
 
 -- IdP challenge storage (Phase 3 — for OIDC state / nonce / PKCE)
+-- entity pins the company the flow started in: the IdP hands back nothing but
+-- state + code, and the redirect_uri registered in each M365 application must
+-- stay identical for every company.
 CREATE TABLE IF NOT EXISTS llx_strongauth_idp_challenge (
     rowid            INTEGER AUTO_INCREMENT PRIMARY KEY,
     state            VARCHAR(64) NOT NULL,
@@ -116,8 +119,10 @@ CREATE TABLE IF NOT EXISTS llx_strongauth_idp_challenge (
     redirect_after   VARCHAR(512),
     created_at       DATETIME NOT NULL,
     consumed_at      DATETIME,
+    entity           INTEGER DEFAULT 1,
     UNIQUE KEY uk_state (state),
-    INDEX idx_created (created_at)
+    INDEX idx_created (created_at),
+    INDEX idx_entity (entity)
 ) ENGINE=InnoDB;
 
 -- WebAuthn challenge storage (Phase 4)
@@ -128,6 +133,7 @@ CREATE TABLE IF NOT EXISTS llx_strongauth_webauthn_challenge (
     purpose          VARCHAR(32) NOT NULL,             -- 'register' | 'authenticate'
     created_at       DATETIME NOT NULL,
     consumed_at      DATETIME,
+    entity           INTEGER DEFAULT 1,
     INDEX idx_challenge (challenge)
 ) ENGINE=InnoDB;
 

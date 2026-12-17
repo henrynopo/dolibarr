@@ -68,8 +68,16 @@ if ($mustEnrollId > 0
     // Self-service enrollment.
     $targetId = (int) $actor->id;
 } else {
-    header('Location: '.DOL_URL_ROOT.'/index.php');
+    header('Location: '.StrongAuth_Entity::url(DOL_URL_ROOT.'/index.php', StrongAuth_Entity::loginPageEntity()));
     exit;
+}
+
+// Entity the wizard runs in. Forced (pre-login) mode follows the entity of the
+// login in progress — the hook carries it in the URL and in the session —
+// because $conf->entity is the default entity on an anonymous request.
+$enrollEntity = $forcedMode ? StrongAuth_Entity::loginPageEntity() : (int) $conf->entity;
+if ($forcedMode) {
+    StrongAuth_Entity::adoptConsts($enrollEntity);
 }
 
 // Load the target (entity guard: entity=0 users are visible from every
@@ -125,7 +133,7 @@ if ($step === 3 && $ackSaved && !empty($sessionBackup)) {
         // Pre-login flow: the user proved a live code during this session, so
         // afterLogin honors the short-lived marker for the final password POST.
         $_SESSION['strongauth_2fa_passed'][(int) $targetUser->id] = time();
-        header('Location: '.DOL_URL_ROOT.'/index.php');
+        header('Location: '.StrongAuth_Entity::url(DOL_URL_ROOT.'/index.php', $enrollEntity));
     } elseif ($forUserId > 0 && $actor !== null && (int) $forUserId !== (int) $actor->id) {
         // Admin enrolled for someone else — back to the target's card.
         header('Location: '.DOL_URL_ROOT.'/user/card.php?id='.(int) $targetUser->id);
@@ -138,7 +146,11 @@ if ($step === 3 && $ackSaved && !empty($sessionBackup)) {
 
 // Anything that is not a renderable step → restart the wizard.
 if ($step !== 1 && $step !== 2) {
-    header('Location: ?step=1'.($forcedMode || $forUserId <= 0 ? '' : '&for_user='.$forUserId));
+    $restartUrl = '?step=1'.($forcedMode || $forUserId <= 0 ? '' : '&for_user='.$forUserId);
+    if ($forcedMode) {
+        $restartUrl = StrongAuth_Entity::url($restartUrl, $enrollEntity);
+    }
+    header('Location: '.$restartUrl);
     exit;
 }
 
@@ -162,6 +174,14 @@ print '<h2>'.$title.($forcedMode ? '' : ' — '.dol_escape_htmltag($targetUser->
 print '</div>';
 
 $factor = new Factor_TOTP();
+
+// Forced (pre-login) mode: carry the entity in the POST as well, so the wizard
+// keeps running on the right company even when the URL no longer has it.
+$entityFields = '';
+if ($forcedMode) {
+    $entityFields = '<input type="hidden" name="entity" value="'.(int) $enrollEntity.'">'
+        .'<input type="hidden" name="loginfunction" value="loginfunction">';
+}
 
 // ============== STEP 1: present QR + require confirmation ==============
 if ($step === 1 || ($step === 2 && empty($sessionSecret))) {
@@ -187,6 +207,7 @@ if ($step === 1 || ($step === 2 && empty($sessionSecret))) {
     print '<form method="POST">';
     print '<input type="hidden" name="step" value="2">';
     print '<input type="hidden" name="token" value="'.newToken().'">';
+    print $entityFields;
     if (!$forcedMode) {
         print '<input type="hidden" name="for_user" value="'.(int) $targetUser->id.'">';
     }
@@ -206,7 +227,7 @@ elseif ($step === 2 && !empty($sessionSecret)) {
     // return false because no DB row exists. Verify the in-session secret directly.
     $code = preg_replace('/\s+/', '', (string) $confirmCode);
     if (strlen($code) !== 6 || !ctype_digit($code) || !$factor->verifyEnrollmentCode($sessionSecret, $code)) {
-        renderEnrollInvalidCode();
+        renderEnrollInvalidCode($forcedMode ? StrongAuth_Entity::url('?step=1', $enrollEntity) : '?step=1');
         if ($forcedMode) { print '</body></html>'; } else { llxFooter(); }
         $db->close(); exit;
     }
@@ -233,6 +254,7 @@ elseif ($step === 2 && !empty($sessionSecret)) {
     print '<form method="POST">';
     print '<input type="hidden" name="step" value="3">';
     print '<input type="hidden" name="token" value="'.newToken().'">';
+    print $entityFields;
     if (!$forcedMode) {
         print '<input type="hidden" name="for_user" value="'.(int) $targetUser->id.'">';
     }
@@ -255,9 +277,9 @@ $db->close();
 // Local helpers
 // ---------------------------------------------------------------------------
 
-function renderEnrollInvalidCode(): void
+function renderEnrollInvalidCode(string $backUrl = '?step=1'): void
 {
     global $langs;
     print '<div class="error">'.$langs->trans('StrongAuthEnrollInvalidCode').'</div>';
-    print '<p><a href="?step=1">'.$langs->trans('StrongAuthEnrollBack').'</a></p>';
+    print '<p><a href="'.dol_escape_htmltag($backUrl).'">'.$langs->trans('StrongAuthEnrollBack').'</a></p>';
 }

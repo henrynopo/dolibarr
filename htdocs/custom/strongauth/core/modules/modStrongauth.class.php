@@ -30,8 +30,8 @@ class modStrongauth extends DolibarrModules
         $this->description  = 'StrongAuthDescription';
         $this->editor_name  = 'HaoSG Group';
         $this->editor_url   = 'https://haosg.com';
-        $this->version      = '1.0.0';
-        $this->long_version = '1.0.0 [ Dolibarr 22.0.x - 24.0.x ]';
+        $this->version      = '1.0.4';
+        $this->long_version = '1.0.4 [ Dolibarr 22.0.x - 24.0.x ]';
 
         $this->const_name   = 'MAIN_MODULE_'.strtoupper($this->name);
         $this->special      = 0;
@@ -132,6 +132,13 @@ class modStrongauth extends DolibarrModules
                 $this->saRunSqlFile($sqlFile);
             }
         }
+
+        // ---- 2b. Upgrade path: entity column on the challenge tables ----
+        // The OIDC challenge row carries the company across the IdP round trip
+        // (1.0.2). The SSO endpoints self-heal as well, so an upgrade never
+        // needs a manual ALTER TABLE.
+        require_once dirname(__DIR__, 2).'/class/StrongAuth_Entity.class.php';
+        StrongAuth_Entity::ensureChallengeEntityColumn();
 
         // DolibarrModules has no $this->entity — the current entity is in $conf.
         $entity = (int) $conf->entity;

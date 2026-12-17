@@ -1,5 +1,86 @@
 StrongAuth ChangeLog
 
+1.0.4 — 2026-12-17
+  multicompany: selecting a company on the login page now really switches the IdP
+  * FIXED: choosing another company in the multicompany combobox did not
+    reload the login page, so the SSO buttons kept pointing at the previously
+    selected company's provider and the sign-in failed. multicompany renders
+    the combobox through ajax_combobox() (Select2 4.0.x), which signals a new
+    selection with jQuery's synthetic $element.trigger('change'); jQuery runs
+    only its own handlers and calls a native method of that name only when one
+    exists (none for 'change'), so the native addEventListener('change')
+    listener of 1.0.3 never fired. The handler is now bound through jQuery
+    (native fallback when jQuery is absent), and it is emitted even when the
+    selected company has no IdP, so the user can switch to one that has.
+  * STRONGAUTH_CODE_REV = 2026-12-17-r8.
+
+1.0.3 — 2026-12-17
+  multicompany: login page reads the selected company only; clearer SSO errors
+  * FIXED: the login page listed the SSO buttons of EVERY company that has an
+    enabled IdP, i.e. it loaded the other entities' provider configuration.
+    Only the selected company is read and rendered now; changing the
+    multicompany combobox reloads the page with
+    ?entity=N&loginfunction=loginfunction so that company's buttons are
+    rendered. StrongAuth_ProviderRegistry::entitiesWithIdp() removed.
+  * NEW: admin/idp_setup.php "Test" also checks the STORED client secret
+    against the Entra token endpoint (client_credentials grant) and reports
+    whether Microsoft accepts it — the discovery document alone says nothing
+    about the credentials.
+  * NEW: idp_setup.php refuses a GUID-shaped client secret for Entra (that is
+    the Secret ID, which Microsoft rejects with AADSTS7000215) and states
+    which company the page configures. The secret is read with the 'password'
+    filter (no sanitizing) and trimmed.
+  * NEW: the SSO error page names the company and the Application (client) ID
+    that were used, so the failing app can be identified. The stack trace is
+    no longer printed on that page (it stays in the Dolibarr log).
+  * NEW: a stored secret that cannot be decrypted with the current key is
+    reported as such instead of being sent as "no secret".
+  * BUNDLED VENDOR: firebase/php-jwt v7.1.1 -> v7.3.1 (no module code change).
+    7.3.0 rejects ES256/ES256K/ES384 signatures of the wrong length, 7.2.3
+    rejects non-scalar alg/kid headers, 7.3.1 skips unknown JWK key types
+    instead of failing the whole key set. composer.lock and
+    vendor/composer/installed.{json,php} were updated by hand (no composer on
+    the build machine); the module's ^7.0 constraint is unchanged.
+  * STRONGAUTH_CODE_REV = 2026-12-17-r7.
+
+1.0.2 — 2026-12-17
+  multicompany: per-entity SSO and entity-safe login flow
+  * FIXED: SSO always ran in the default entity. Every pre-login surface
+    (login-page buttons, views/sso/login.php, views/sso/callback.php) used
+    $conf->entity, which is entity 1 for an anonymous request, so another
+    company's M365 configuration was never loaded and the callback redirect
+    (no entity) was tested against entity 1 by
+    check_user_password_strongauth_sso().
+  * FIXED: the module's own redirects (2FA pending, wrong factor, lockout,
+    policy rejection, forced TOTP enrollment) dropped the entity. The login
+    page came back on entity 1, the re-submitted password/code was checked
+    against the wrong company ("Bad login/password"), and the pre-login
+    enrollment wizard answered accessforbidden() for users of another entity.
+  * NEW: StrongAuth_Entity — validated entity resolution (active llx_entity
+    rows only), entity-carrying URLs (entity + loginfunction), pending-entity
+    session marker, constant reload for the flow's entity, idempotent schema
+    migration.
+  * NEW: llx_strongauth_idp_challenge.entity pins the company across the IdP
+    round trip (auto ALTER on module activation and in both SSO endpoints) —
+    the redirect_uri registered in each M365 application is unchanged.
+    llx_strongauth_webauthn_challenge gets the same column (schema parity).
+  * ProviderRegistry is per entity (instance cache keyed by entity, configs
+    are NOT inherited across entities); new entitiesWithIdp() and
+    lookupChallenge().
+  * Login page: one SSO button per company that has an enabled IdP, labelled
+    with the company name; with MULTICOMPANY_HIDE_LOGIN_COMBOBOX only the
+    entity of the page is shown (other companies are not disclosed). The
+    pending-2FA form carries a hidden entity when the combobox is hidden and
+    the pre-login WebAuthn fetch URL carries the entity.
+  * OIDC user lookup runs in the flow's entity and re-checks
+    multicompany::checkRight() (parity with core password login); SSO
+    session, binding and audit rows are written with that entity; the
+    callback reloads that entity's constants.
+  * STRONGAUTH_ADMIN_BREAKGLASS defaults to ON when the current entity has
+    no row for it (was: OFF) — consistent with the documented default, so a
+    missing row can no longer lock an admin out.
+  * STRONGAUTH_CODE_REV = 2026-12-17-r6.
+
 1.0.1 — 2026-09-21
   Login-flow fixes (passkey-enrollment regression)
   * FIXED: enrolling a Passkey silently flipped internal-domain users from

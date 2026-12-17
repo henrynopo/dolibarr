@@ -62,8 +62,11 @@ class StrongAuth_Orchestrator
         // the same rules as everyone else. Only turn it off once SSO is fully
         // verified — an IdP outage then locks admins out too (recovery =
         // temporarily clear the internal domains constant in the database).
+        // The default is ON, including in an entity that has no row for the
+        // constant (the module writes its defaults in the entity it was
+        // enabled from) — an admin must never be locked out by a missing row.
         $isAdmin = !empty($user->admin)
-                   && !empty($conf->global->STRONGAUTH_ADMIN_BREAKGLASS);
+                   && getDolGlobalInt('STRONGAUTH_ADMIN_BREAKGLASS', 1);
 
         if ($isAdmin) {
             // Break-glass exempts admins from the IdP-only rule only — an

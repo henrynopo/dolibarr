@@ -23,6 +23,9 @@ class StrongAuth_Audit
     /**
      * Append an event to the audit log. Never throws — failures are silently
      * swallowed and dol_syslog'd so that audit problems do not block login.
+     *
+     * @param  int|null $entity  Entity to attribute the event to; null = $conf->entity
+     *                           (pre-login callers must pass it explicitly)
      */
     public static function log(
         DoliDB $db,
@@ -30,7 +33,8 @@ class StrongAuth_Audit
         ?string $usernameTry,
         string $eventType,
         ?string $method,
-        ?string $detail = null
+        ?string $detail = null,
+        ?int $entity = null
     ): void {
         global $conf;
         try {
@@ -47,7 +51,7 @@ class StrongAuth_Audit
                  ."'".$db->escape($ip)."', "
                  ."'".$db->escape($ua)."', "
                  .(!empty($detail) ? "'".$db->escape($detail)."'" : 'NULL').", "
-                 .(int) $conf->entity
+                 .(int) ($entity !== null ? $entity : $conf->entity)
                  .")";
             $db->query($sql);
         } catch (Throwable $e) {
