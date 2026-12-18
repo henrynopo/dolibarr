@@ -223,16 +223,20 @@ class InterfaceAccountingHook extends DolibarrTriggers
 			dol_syslog('SGPayroll: pdf_payslip_sgpayroll class not found - PDF generation skipped', LOG_ERR);
 		}
 		
-		// Define relative path and absolute path
-		$relDir  = 'sghr/documents/'.$object->fk_user;
+		// Define relative path and absolute path — per-entity vault layout, same as documents_list.php:
+		// the file lands in sghr/documents/<entity>/<user id>/ so an entity-bounded download query can
+		// never serve another entity's payslip, even for a user id shared between entities.
+		$relDir  = 'sghr/documents/'.(int) $conf->entity.'/'.(int) $object->fk_user;
 		$absDir  = DOL_DATA_ROOT.'/'.$relDir;
 		if (!is_dir($absDir)) {
 			dol_mkdir($absDir);
 		}
 
-		// Generate filename
-		$empName = sgpayroll_format_employee_name($object->firstname, $object->lastname);
-		$filename = 'Payslip_'.preg_replace('/\s+/', '_', $empName).'_'.$object->pay_year.'-'.str_pad($object->pay_month, 2, '0', STR_PAD_LEFT).'.pdf';
+		// Generate filename — Payslip_<name>_<yyyy-mm>.pdf. The employee name is user-controlled data
+		// ending in a file path: it goes through the module helper (control characters dropped, path
+		// separators, quotes and ".." removed, length capped) so a crafted or over-long name can
+		// neither escape the vault directory nor make the file write fail.
+		$filename = 'Payslip_'.sghr_name_for_file(sgpayroll_format_employee_name($object->firstname, $object->lastname)).'_'.(int) $object->pay_year.'-'.str_pad((int) $object->pay_month, 2, '0', STR_PAD_LEFT).'.pdf';
 		$absPath = $absDir.'/'.$filename;
 		$relPath = $relDir.'/'.$filename;
 
@@ -282,7 +286,12 @@ class InterfaceAccountingHook extends DolibarrTriggers
 	private function pushUserWarning($langs, $msg)
 	{
 		if (function_exists('setEventMessages')) {
-			setEventMessages($langs->trans('PayslipApproveAccountingFailed', $msg), null, 'warnings');
+			// Event messages are rendered as HTML and Translate::trans() keeps a few tag fragments
+			// (<a , <span, '>'): the message embeds the journal label, hence the employee name.
+			// Without '<' and '>' no markup can survive and legit text stays readable
+			// (no strip_tags(): it would cut the text at an unclosed '<').
+			$safe = str_replace(array('<', '>'), '', (string) $msg);
+			setEventMessages($langs->trans('PayslipApproveAccountingFailed', $safe), null, 'warnings');
 		}
 	}
 

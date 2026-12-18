@@ -1,51 +1,61 @@
 <?php
+// Fragment of a card page (included after its gate): never a direct entry point
+if (!isset($GLOBALS['db']) || !is_object($GLOBALS['db'])) die('Forbidden');
 
+// HTML sheet of a job position, written into a PDF by recruitment/card.php.
+// Every stored value is escaped here: this fragment never trusts what a recruiter typed in.
 $spc    = str_repeat("&nbsp;",4);
 
-$title = $object->label;
+$title = dol_escape_htmltag($object->label);
 
 $html = '';
 $html.= '<div align="center"><h1>'.$title.'</h1></div>';
 $html.= '<br><br>';
-    
 
 
 $html.= '<br><div class="title_div">&nbsp;&nbsp;<b>'.$langs->trans('recrutement').'</b></div>';
 $html.= '<table class="border_1" width="100%" cellpadding="3" cellspacing="2">';
 
-    $Department->fetch($object->Department);
+    // Every linked record is shown only when it exists and is readable (entity-filtered fetch), nothing otherwise
+    $departmentLoaded = ((int) $object->Department > 0 && $Department->fetch((int) $object->Department) > 0);
     $html.= '<tr>';
         $html.= '<td width="25%">'.$langs->trans('PosteOccupe').'</td>';
-        $html.= '<td width="75%">'.$object->label.'</td>';
+        $html.= '<td width="75%">'.dol_escape_htmltag($object->label).'</td>';
     $html.= '</tr>';
 
     $html.= '<tr>';
         $html.= '<td >'.$langs->trans('Department').'</td>';
-        $html.= '<td>'.$Department->label.'</td>';
+        $html.= '<td>'.dol_escape_htmltag($departmentLoaded ? $Department->label : '').'</td>';
     $html.= '</tr>';
 
     $html.= '<tr>';
         $html.= '<td>'.$langs->trans('lieu').'</td>';
-        $societe->fetch($object->lieu);
+        $societeLoaded = ((int) $object->lieu > 0 && $societe->fetch((int) $object->lieu) > 0);
         // $html.= '<td>'.$form->select_company($object->lieu,'lieu','','SelectThirdParty').'</td>';
-        $html.= '<td>'.$societe->getFullName($langs).'</td>';
+        $html.= '<td>'.($societeLoaded ? dol_escape_htmltag($societe->getFullName($langs)) : '').'</td>';
     $html.= '</tr>';
 
     $html.= '<tr>';
         $html.= '<td >'.$langs->trans('email').'</td>';
-        $html.= '<td >'.$object->email.'</td>';
+        $html.= '<td >'.dol_escape_htmltag($object->email).'</td>';
     $html.= '</tr>';
+
+    // Users (responsible recruiter, HR responsible) are shown only when they belong to the entities of the current user
+    $userEntities = array_map('intval', explode(',', getEntity('user')));
+    $userInScope = function ($userId) use ($db, $userEntities) {
+        $tmpuser = new User($db);
+        return ((int) $userId > 0 && $tmpuser->fetch((int) $userId) > 0 && in_array((int) $tmpuser->entity, $userEntities, true)) ? $tmpuser : null;
+    };
 
     $html.= '<tr>';
         $html.= '<td >'.$langs->trans('responsable_recrutement').'</td>';
-        $responsable_recrutement = new user($db);
-        $responsable_recrutement->fetch($object->responsable_recrutement);
-        $html.= '<td >'.$responsable_recrutement->getFullName($langs).'</td>';
+        $responsable_recrutement = $userInScope($object->responsable_recrutement);
+        $html.= '<td >'.($responsable_recrutement ? dol_escape_htmltag($responsable_recrutement->getFullName($langs)) : '').'</td>';
     $html.= '</tr>';
 
     $html.= '<tr>';
         $html.= '<td >'.$langs->trans('nb_nouveauemploye').'</td>';
-        $html.= '<td >'.$object->nb_nouveauemploye.'</td>';
+        $html.= '<td >'.((int) $object->nb_nouveauemploye).'</td>';
     $html.= '</tr>';
    $html.= '<tr><td colspan="2" style="line-height:1"></td></tr>';
 $html.= '</table>';
@@ -57,33 +67,32 @@ $html.= '<table class="border_1" width="100%" cellpadding="3" cellspacing="2">';
 
     $html.= '<tr>';
         $html.= '<td width="25%">'.$langs->trans('responsable_RH').'</td>';
-        $responsable_RH = new user($db);
-        $responsable_RH->fetch($object->responsable_RH);
+        $responsable_RH = $userInScope($object->responsable_RH);
         // $html.= '<td >'.$responsable_RH->firstname.' '.$responsable_recrutement->lastname.'</td>';
-        $html.= '<td width="75%">'.$responsable_RH->getFullName($langs).'</td>';
+        $html.= '<td width="75%">'.($responsable_RH ? dol_escape_htmltag($responsable_RH->getFullName($langs)) : '').'</td>';
     $html.= '</tr>';
     $html.= '<tr>';
-        $data='';
+        $date='';
         if($object->date){
             $date=explode('-', $object->date);
             $date=$date[2].'/'.$date[1].'/'.$date[0];
         }
         $html.= '<td >'.$langs->trans('date_pr_empbouche').'</td>';
-        $html.= '<td >'.$date.'</td>';
+        $html.= '<td >'.dol_escape_htmltag($date).'</td>';
     $html.= '</tr>';
 
     $html.= '<tr>';
         $html.= '<td >'.$langs->trans('Status').'</td>';
         $html.= '<td>';
-            $html.= $langs->trans($object->status);
+            $html.= dol_escape_htmltag($langs->trans($object->status));
         $html.= '</td>';
     $html.= '</tr>';
 
     $html.= '<tr>';
         $html.= '<td class="firsttd200px" >'.$langs->trans('description_p').'</td>';
-        $html.= '<td >'.nl2br($object->description).'</td>';
+        $html.= '<td >'.nl2br(dol_escape_htmltag($object->description)).'</td>';
     $html.= '</tr>';
-    
+
     $html.= '<tr><td colspan="2" style="line-height:1"></td></tr>';
 $html.= '</table>';
 

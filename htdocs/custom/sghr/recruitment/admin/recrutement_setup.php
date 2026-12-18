@@ -23,38 +23,52 @@
  * 				Put some comments here
  */
 // Dolibarr environment
+$res = 0;
 if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main.inc.php"); // sghr subdir depth
 if (! $res && file_exists("../../../../main.inc.php")) $res=@include("../../../../main.inc.php"); // sghr sub-subdir depth
 if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../../../../main.inc.php"); // sghr deeper
-$res = @include("../../main.inc.php"); // From htdocs directory
-if (! $res) {
-    $res = @include("../../../main.inc.php"); // From "custom" directory
-}
+if (! $res && file_exists("../../main.inc.php")) $res=@include("../../main.inc.php"); // From htdocs directory
+if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main.inc.php"); // From "custom" directory
+if (! $res) { die('Include of main fails'); }
+
+// Entry gate: module enabled, internal user and administrator only, before any data is read
+if (!isModEnabled('sghr') || empty($user->id) || $user->socid > 0 || !$user->admin) accessforbidden();
 
 // Libraries
 require_once DOL_DOCUMENT_ROOT . "/core/lib/admin.lib.php";
 require_once '../lib/recrutement.lib.php';
+dol_include_once('/sghr/lib/sghr.lib.php');    // verifyToken()
 
 // Translations
 $langs->load("recruitment@sghr");
-
-// Access control
-if (! $user->admin) {
-    accessforbidden();
-}
+$langs->load('sghr@sghr');    // InvalidToken
 
 // Parameters
-$action = GETPOST('action', 'alpha');
+$action = GETPOST('action', 'aZ09');
+
+// Constants this page is allowed to write
+$setup_constants = array(
+	'EACCESS_ROOT_URL', 'EACCESS_TITLE', 'EACCESS_GOBACK_URL', 'EACCESS_PHONE', 'EACCESS_EMAIL',
+	'EACCESS_PRIMARY_COLOR', 'EACCESS_HEADER_IMG', 'EACCESS_ACTIVATE_INVOICES', 'EACCESS_ACTIVATE_PROPALS',
+	'EACCESS_ACTIVATE_ORDERS', 'EACCESS_LOGIN_EXTRA_HTML', 'EACCESS_RGPD_MSG'
+);
 
 /*
- * Actions
+ * Actions (a setting is only written by a POST carrying a valid token)
  */
+$isWrite = (strpos($action, 'set_') === 0 || strpos($action, 'del_') === 0);
+if ($isWrite && ($_SERVER['REQUEST_METHOD'] !== 'POST' || !verifyToken(GETPOST('token', 'aZ09')))) {
+	setEventMessages($langs->trans('InvalidToken'), null, 'errors');
+	$action = '';
+}
+
 if (preg_match('/set_(.*)/',$action,$reg))
 {
 	$code=$reg[1];
-	if (dolibarr_set_const($db, $code, GETPOST($code), 'chaine', 0, '', $conf->entity) > 0)
+	if (!in_array($code, $setup_constants, true)) accessforbidden();
+	if (dolibarr_set_const($db, $code, GETPOST($code, 'restricthtml'), 'chaine', 0, '', $conf->entity) > 0)
 	{
-		header("Location: ".$_SERVER["PHP_SELF"]);
+		header("Location: recrutement_setup.php");
 		exit;
 	}
 	else
@@ -62,13 +76,14 @@ if (preg_match('/set_(.*)/',$action,$reg))
 		dol_print_error($db);
 	}
 }
-	
+
 if (preg_match('/del_(.*)/',$action,$reg))
 {
 	$code=$reg[1];
+	if (!in_array($code, $setup_constants, true)) accessforbidden();
 	if (dolibarr_del_const($db, $code, $conf->entity) > 0)
 	{
-		Header("Location: ".$_SERVER["PHP_SELF"]);
+		header("Location: recrutement_setup.php");
 		exit;
 	}
 	else
@@ -86,11 +101,11 @@ llxHeader('', $langs->trans($page_name));
 // Subheader
 $linkback = '<a href="' . DOL_URL_ROOT . '/admin/modules.php">'
     . $langs->trans("BackToModuleList") . '</a>';
-print_fiche_titre($langs->trans($page_name), $linkback);
+print load_fiche_titre($langs->trans($page_name), $linkback);
 
 // Configuration header
 $head = recrutementAdminPrepareHead();
-dol_fiche_head(
+print dol_get_fiche_head(
     $head,
     'settings',
     $langs->trans("ModuleName"),
@@ -107,13 +122,8 @@ $form=new Form($db);
 $var=false;
 print '<table class="noborder" width="100%">';
 
-dol_include_once('/sghr/recruitment/www/class/context.class.php');
-$context = Context::getInstance();
-//$context = new Context();
+// (the "eaccess" customer gate of the original template is not part of this module: no Context class, no gate link)
 _print_input_form_part('EACCESS_ROOT_URL',false,'',array('placeholder'=>'http://'),'input','EACCESS_ROOT_URL_HELP');
-print '<tr>';
-print '<td colspan="3" ><a target="_blank" href="'.$context->getRootUrl().'" ><i class="fa fa-arrow-right" ></i> '.$langs->trans('AccessToCustomerGate').'</a></td>'."\n";
-print '</tr>';
 _print_input_form_part('EACCESS_TITLE',false,'',array(),'input','EACCESS_TITLE_HELP');
 _print_input_form_part('EACCESS_GOBACK_URL',false,'',array(),'input','EACCESS_GOBACK_URL_HELP');
 _print_input_form_part('EACCESS_PHONE');
@@ -146,6 +156,23 @@ llxFooter();
 $db->close();
 
 
+/**
+ * Tabs of this setup page (the former helper lived in a lib that no longer exists: defined here so the page can render)
+ *
+ * @return array<string,array{0:string,1:string,2:string}> Array of [url, label, id] like Dolibarr head arrays
+ */
+function recrutementAdminPrepareHead()
+{
+    global $langs;
+    $h = 0;
+    $head = array();
+    $head[$h][0] = 'recrutement_setup.php';
+    $head[$h][1] = $langs->trans("Settings");
+    $head[$h][2] = 'settings';
+    $h++;
+    return $head;
+}
+
 function _print_title($title="")
 {
     global $langs;
@@ -170,8 +197,7 @@ function _print_on_off($confkey, $title = false, $desc ='')
     print '</td>';
     print '<td align="center" width="20">&nbsp;</td>';
     print '<td align="center" width="300">';
-    print '<form method="POST" action="'.$_SERVER['PHP_SELF'].'">';
-    print '<input type="hidden" name="token" value="'.$_SESSION['newtoken'].'">';
+    print '<form method="POST" action="recrutement_setup.php"><input type="hidden" name="token" value="'.newToken().'">';
     print '<input type="hidden" name="action" value="set_'.$confkey.'">';
     print ajax_constantonoff($confkey);
     print '</form>';
@@ -191,7 +217,7 @@ function _print_input_form_part($confkey, $title = false, $desc ='', $metas = ar
     
     if($type!='textarea'){
         $defaultMetas['type']   = 'text';
-        $defaultMetas['value']  = $conf->global->{$confkey};
+        $defaultMetas['value']  = getDolGlobalString($confkey);
     }
     
     
@@ -199,7 +225,7 @@ function _print_input_form_part($confkey, $title = false, $desc ='', $metas = ar
     $metascompil = '';
     foreach ($metas as $key => $values)
     {
-        $metascompil .= ' '.$key.'="'.$values.'" ';
+        $metascompil .= ' '.$key.'="'.dol_escape_htmltag((string) $values).'" ';
     }
     
     print '<tr '.$bc[$var].'>';
@@ -220,11 +246,10 @@ function _print_input_form_part($confkey, $title = false, $desc ='', $metas = ar
     print '</td>';
     print '<td align="center" width="20">&nbsp;</td>';
     print '<td align="right" width="300">';
-    print '<form method="POST" action="'.$_SERVER['PHP_SELF'].'">';
-    print '<input type="hidden" name="token" value="'.$_SESSION['newtoken'].'">';
+    print '<form method="POST" action="recrutement_setup.php"><input type="hidden" name="token" value="'.newToken().'">';
     print '<input type="hidden" name="action" value="set_'.$confkey.'">';
     if($type=='textarea'){
-        print '<textarea '.$metascompil.'  >'.dol_htmlentities($conf->global->{$confkey}).'</textarea>';
+        print '<textarea '.$metascompil.'  >'.dol_htmlentities(getDolGlobalString($confkey)).'</textarea>';
     }
     else {
         print '<input '.$metascompil.'  />';

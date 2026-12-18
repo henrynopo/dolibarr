@@ -36,7 +36,12 @@ $langs->loadLangs(array('sghr@sghr', 'users', 'hrm'));
 
 // Security check
 if (!isModEnabled('sghr')) accessforbidden('Module not enabled');
-$result = restrictedArea($user, 'sghr', 0, '', 'employee', '', 'read_all');
+if (empty($user->id) || $user->socid > 0) accessforbidden(); // never anonymous, never external users
+// Same test as the menu entry ("Employees"): maintaining employee profiles covers reading the directory
+if (!$user->admin && !sghr_user_has_any_right($user, array('employee->read', 'employee->write'))) accessforbidden();
+
+// Script URL of this page for links and forms: escaped on output (PHP_SELF may carry path info)
+$phpSelf = dol_escape_htmltag($_SERVER['PHP_SELF']);
 
 // Initialize hooks
 $hookmanager->initHooks(array('sghremployeelist'));
@@ -175,10 +180,10 @@ if ($user->hasRight('sghr', 'employee', 'write')) {
 	$newcardbutton = dolGetButtonTitle($langs->trans('NewEmployee'), '', 'fa fa-plus-circle', dol_buildpath('/sghr/employee_card.php', 1).'?action=create', '', 1);
 }
 
-print_barre_liste($title, $page, $_SERVER["PHP_SELF"], $param, $sortfield, $sortorder, '', $num, $nbtotalofrecords, 'title_accountancy.png', 0, $newcardbutton, '', $limit);
+print_barre_liste($title, $page, $phpSelf, $param, $sortfield, $sortorder, '', $num, $nbtotalofrecords, 'title_accountancy.png', 0, $newcardbutton, '', $limit);
 
 // ── Search form ──────────────────────────────────────────────────────────────
-print '<form method="POST" id="searchFormList" action="'.$_SERVER["PHP_SELF"].'">'."\n";
+print '<form method="POST" id="searchFormList" action="'.$phpSelf.'">'."\n";
 print '<input type="hidden" name="token" value="'.newToken().'">';
 print '<input type="hidden" name="formfilteraction" id="formfilteraction" value="list">';
 print '<input type="hidden" name="action" value="list">';
@@ -253,18 +258,18 @@ print '</tr>'."\n";
 
 // ── Header row ──────────────────────────────────────────────────────────────
 print '<tr class="liste_titre">';
-print_liste_field_titre('Employee', $_SERVER["PHP_SELF"], 'u.lastname', '', $param, '', $sortfield, $sortorder);
-print_liste_field_titre('Employment', $_SERVER["PHP_SELF"], 'u.dateemployment', '', $param, '', $sortfield, $sortorder, 'center ');
-print_liste_field_titre('Citizenship', $_SERVER["PHP_SELF"], 'e.citizenship', '', $param, '', $sortfield, $sortorder);
-print_liste_field_titre('PassType', $_SERVER["PHP_SELF"], 'e.pass_type', '', $param, '', $sortfield, $sortorder);
-print_liste_field_titre('PassExpiry', $_SERVER["PHP_SELF"], 'e.pass_expiry', '', $param, '', $sortfield, $sortorder, 'center ');
-print_liste_field_titre('EmploymentType', $_SERVER["PHP_SELF"], 'e.employment_type', '', $param, '', $sortfield, $sortorder);
-print_liste_field_titre('CostCentre', $_SERVER["PHP_SELF"], 'cc.code', '', $param, '', $sortfield, $sortorder);
-print_liste_field_titre('WeeklySchedule', $_SERVER["PHP_SELF"], 'e.weekly_schedule', '', $param, '', $sortfield, $sortorder);
-print_liste_field_titre('Salary', $_SERVER["PHP_SELF"], 'e.basic_salary', '', $param, '', $sortfield, $sortorder, 'right ');
-print_liste_field_titre('Currency', $_SERVER["PHP_SELF"], 'e.contract_currency', '', $param, '', $sortfield, $sortorder, 'center ');
-print_liste_field_titre('Status', $_SERVER["PHP_SELF"], 'e.status', '', $param, '', $sortfield, $sortorder, 'center ');
-print_liste_field_titre('', $_SERVER["PHP_SELF"], '', '', $param, '', $sortfield, $sortorder, 'center maxwidthsearch ');
+print_liste_field_titre('Employee', $phpSelf, 'u.lastname', '', $param, '', $sortfield, $sortorder);
+print_liste_field_titre('Employment', $phpSelf, 'u.dateemployment', '', $param, '', $sortfield, $sortorder, 'center ');
+print_liste_field_titre('Citizenship', $phpSelf, 'e.citizenship', '', $param, '', $sortfield, $sortorder);
+print_liste_field_titre('PassType', $phpSelf, 'e.pass_type', '', $param, '', $sortfield, $sortorder);
+print_liste_field_titre('PassExpiry', $phpSelf, 'e.pass_expiry', '', $param, '', $sortfield, $sortorder, 'center ');
+print_liste_field_titre('EmploymentType', $phpSelf, 'e.employment_type', '', $param, '', $sortfield, $sortorder);
+print_liste_field_titre('CostCentre', $phpSelf, 'cc.code', '', $param, '', $sortfield, $sortorder);
+print_liste_field_titre('WeeklySchedule', $phpSelf, 'e.weekly_schedule', '', $param, '', $sortfield, $sortorder);
+print_liste_field_titre('Salary', $phpSelf, 'e.basic_salary', '', $param, '', $sortfield, $sortorder, 'right ');
+print_liste_field_titre('Currency', $phpSelf, 'e.contract_currency', '', $param, '', $sortfield, $sortorder, 'center ');
+print_liste_field_titre('Status', $phpSelf, 'e.status', '', $param, '', $sortfield, $sortorder, 'center ');
+print_liste_field_titre('', $phpSelf, '', '', $param, '', $sortfield, $sortorder, 'center maxwidthsearch ');
 print '</tr>'."\n";
 
 // Build normalized schedule -> preset label lookup (so list shows preset name instead of "Custom")

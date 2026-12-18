@@ -1,16 +1,17 @@
 <?php
-
+// Fragment of card.php, loaded after its entry gate (the rights and the token are checked there too): a direct call is refused.
+if (!defined('DOL_URL_ROOT')) {
+	die('Forbidden');
+}
 if ($action == 'create' && $request_method === 'POST') {
 
-    // // debut
-    // $date = explode('/', GETPOST('debut'));
-    // $debut = $date[2]."-".$date[1]."-".$date[0];
-
-    // // fin
-    // $date = explode('/', GETPOST('fin'));
-    // $fin = $date[2]."-".$date[1]."-".$date[0];
-
-    $value = GETPOST('name');
+    // card.php already checked the write right and the CSRF token of this POST
+    $value = trim(GETPOST('name', 'alpha'));
+    if ($value === '') {
+        setEventMessages($langs->trans('ErrorFieldFormat', $langs->transnoentities('Name')), null, 'errors');
+        header('Location: ./card.php?action=add&page='.(int) $page);
+        exit;
+    }
 
     $insert = array(
         'name'  =>  $value,
@@ -20,12 +21,13 @@ if ($action == 'create' && $request_method === 'POST') {
 
     //If no SQL error we redirect to the request card
     if ($avance > 0) {
-        //header('Location: index.php?id='.$getMarcheID);
-        header('Location: ./card.php?id='. $avance);
+        header('Location: ./card.php?id='.((int) $avance).'&page='.(int) $page);
         exit;
     } else {
         // Otherwise we display the request form with the SQL error message
-        header('Location: card.php?action=request&error=SQL_Create&msg='.$type_document->error);
+        dol_syslog('sghr employeedocs type_document create failed: '.join(',', $type_document->errors), LOG_ERR);
+        setEventMessages($langs->trans('Error'), null, 'errors');
+        header('Location: ./card.php?action=add&page='.(int) $page);
         exit;
     }
 }
@@ -41,10 +43,11 @@ if($action == "add"){
     // dol_fiche_head($head,'affichage',"",0,"logo@type_document");
 
 
-    print '<form method="post" action="'.$_SERVER["PHP_SELF"].'" enctype="multipart/form-data" >';
+    print '<form method="post" action="'.dol_escape_htmltag($_SERVER["PHP_SELF"]).'" >';
 
+    print '<input type="hidden" name="token" value="'.newToken().'" />';
     print '<input type="hidden" name="action" value="create" />';
-    print '<input type="hidden" name="page" value="'.$page.'" />';
+    print '<input type="hidden" name="page" value="'.(int) $page.'" />';
     print '<table class="border" width="100%">';
     print '<tbody>';
     print '<tr>';
@@ -72,8 +75,8 @@ if($action == "add"){
     print '<tr>';
         print '<td colspan="2" >';
         print '<br>';
-        print '<input type="submit" value="'.$langs->trans('Valider').'" name="bouton" class="butAction" />';
-        print '<a href="./index.php?page='.$page.'" class="butAction">'.$langs->trans('Annuler').'</a>';
+        print '<input type="submit" value="'.$langs->trans('Validate').'" name="bouton" class="butAction" />';
+        print '<a href="./index.php?page='.(int) $page.'" class="butAction">'.$langs->trans('Cancel').'</a>';
     print '</tr>';
     print '</table>';
 

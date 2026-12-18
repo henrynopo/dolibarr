@@ -5,11 +5,19 @@ if (! $res && file_exists("../../../../main.inc.php")) $res=@include("../../../.
 if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../../../../main.inc.php"); // sghr deeper
 if (! $res && file_exists("../main.inc.php")) $res=@include("../main.inc.php");       // For root directory
 if (! $res && file_exists("../../main.inc.php")) $res=@include("../../main.inc.php"); // For "custom" 
+if (! $res) { die('Include of main fails'); }
+// Security gate: module enabled, internal user only, CV read right. Must run before any side effect of this page.
+dol_include_once('/sghr/lib/sghr.lib.php');
+if (!isModEnabled('sghr')) accessforbidden();
+if (empty($user->id) || $user->socid > 0) accessforbidden();
+if (!$user->admin && !sghr_user_has_right($user, 'cv->read')) accessforbidden();
+
 require_once DOL_DOCUMENT_ROOT.'/core/lib/admin.lib.php';
 require_once DOL_DOCUMENT_ROOT.'/core/lib/files.lib.php';
 
 
 dol_include_once('/sghr/cv/class/Cv.class.php');
+dol_include_once('/sghr/cv/lib/cv.lib.php');
 dol_include_once('/core/class/html.form.class.php');
 require_once DOL_DOCUMENT_ROOT.'/projet/class/project.class.php';
 require_once DOL_DOCUMENT_ROOT.'/projet/class/task.class.php';
@@ -28,16 +36,20 @@ $tache          = new Task($db);
 $form           = new Form($db);
 
 $var 				= true;
-$sortfield 			= ($_GET['sortfield']) ? $_GET['sortfield'] : "rowid";
-$sortorder 			= ($_GET['sortorder']) ? $_GET['sortorder'] : "DESC";
-$id 				= (int) $_GET['id'];
-$action   			= $_GET['action'];
+$sortfield 			= GETPOST('sortfield', 'aZ09') ? GETPOST('sortfield', 'aZ09') : "rowid";
+$sortorder 			= preg_match('/^(asc|desc)$/i', GETPOST('sortorder', 'aZ09')) ? strtoupper(GETPOST('sortorder', 'aZ09')) : "DESC";
+$id 				= (int) GETPOST('id', 'int');
+$action   			= GETPOST('action', 'aZ09');
+$bc = array(0 => 'class="pair"', 1 => 'class="impair"');
+// Sort columns are restricted to an allow-list of real CV columns.
+if (!in_array($sortfield, array('rowid', 'ref', 'fk_user', 'datehire', 'module'), true)) $sortfield = 'rowid';
 
 $cvProfile->upgradeModuleEcv();
 
 $objdocs  = new Cv($db);
 global $dolibarr_main_data_root;
-if (!dolibarr_get_const($db,'ECV_CHANGEPATHDOCS',0)){
+// Legacy document migration (directory copy, chmod and a global constant): administrators only.
+if ($user->admin && !dolibarr_get_const($db,'ECV_CHANGEPATHDOCS',0)){
 	$source = dol_buildpath('/uploads/ecv');
 	if(@is_dir($source)){
 		$docdir = $dolibarr_main_data_root.'/ecv';
@@ -54,34 +66,38 @@ if (!dolibarr_get_const($db,'ECV_CHANGEPATHDOCS',0)){
 }
 
 
-if (!$user->rights->sghr->cv->read) {
-	accessforbidden();
+// The read right is already enforced by the security gate at the top of this script.
+
+
+$srch_rowid 		= GETPOST('srch_rowid', 'alphanohtml');
+$srch_fk_user 		= GETPOST('srch_fk_user', 'int');
+$srch_date 		= GETPOST('srch_date', 'alpha');
+$srch_module 		= GETPOST('srch_module', 'alpha');
+
+$date = '';
+$datem = array();
+if (preg_match('/^(\d{2})\/(\d{2})\/(\d{4})$/D', $srch_date, $datem) && checkdate((int) $datem[2], (int) $datem[1], (int) $datem[3])) {
+	$srch_date = $datem[0];
+	$date = $datem[3].'-'.$datem[2].'-'.$datem[1];
+} else {
+	$srch_date = '';
 }
 
+$filter = (!empty($srch_rowid)) ? " AND ref LIKE '%".$db->escape($db->escapeforlike($srch_rowid))."%'" : "";
 
-$srch_rowid 		= GETPOST('srch_rowid');
-$srch_fk_user 		= GETPOST('srch_fk_user');
-$srch_date 		= GETPOST('srch_date');
-$srch_module 		= GETPOST('srch_module');
-
-$date = explode('/', $srch_date);
-$date = $date[2]."-".$date[1]."-".$date[0];
-
-$filter .= (!empty($srch_rowid)) ? " AND ref like '%".$srch_rowid."%'" : "";
-
-$filter .= (!empty($srch_fk_user)) ? " AND fk_user like '%".$srch_fk_user."%'" : "";
+$filter .= (!empty($srch_fk_user)) ? " AND fk_user = ".(int) $srch_fk_user : "";
 
 
-$filter .= (!empty($srch_date)) ? " AND CAST(datehire as date) = '".$date."' " : "";
+$filter .= (!empty($srch_date)) ? " AND CAST(datehire as date) = '".$db->escape($date)."' " : "";
 
-$filter .= (!empty($srch_module)) ? " AND module like '%".$srch_module."%'" : "";
+$filter .= (!empty($srch_module)) ? " AND module LIKE '%".$db->escape($db->escapeforlike($srch_module))."%'" : "";
 
 
 
 
 $limit 	= $conf->liste_limit+1;
 
-$page 	= GETPOST("page",'int');
+$page 	= (int) GETPOST("page",'int');
 $page = is_numeric($page) ? $page : 0;
 $page = $page == -1 ? 0 : $page;
 $offset = $limit * $page;
@@ -107,17 +123,19 @@ $morejs  = array();
 llxHeader(array(), $modname,'','','','',$morejs,0,0);
 
 
-print_barre_liste($modname, $page, $_SERVER["PHP_SELF"], "", $sortfield, $sortorder, "", $nbrtotal, $nbrtotalnofiltr);
+print_barre_liste($modname, $page, dol_escape_htmltag($_SERVER["PHP_SELF"]), "", $sortfield, $sortorder, "", $nbrtotal, $nbrtotalnofiltr);
 
-print '<form method="get" action="'.$_SERVER["PHP_SELF"].'">'."\n";
-print '<input name="pagem" type="hidden" value="'.$page.'">';
-print '<input name="offsetm" type="hidden" value="'.$offset.'">';
-print '<input name="limitm" type="hidden" value="'.$limit.'">';
-print '<input name="filterm" type="hidden" value="'.$filter.'">';
-print '<input name="id_cv" type="hidden" value="'.$id_ecv.'">';
+print '<form method="get" action="'.dol_escape_htmltag($_SERVER["PHP_SELF"]).'">'."\n";
+print '<input name="pagem" type="hidden" value="'.(int) $page.'">';
+print '<input name="offsetm" type="hidden" value="'.(int) $offset.'">';
+print '<input name="limitm" type="hidden" value="'.(int) $limit.'">';
+print '<input name="filterm" type="hidden" value="'.dol_escape_htmltag($filter).'">';
+print '<input name="id_cv" type="hidden" value="'.(int) $id.'">';
 
 print '<div style="float: right; margin: 8px;">';
-print '<a href="card.php?action=add" class="butAction" >'.$langs->trans("Add").'</a>';
+if ($user->admin || sghr_user_has_right($user, 'cv->write')) {
+	print '<a href="card.php?action=add" class="butAction" >'.$langs->trans("Add").'</a>';
+}
 print '</div>';
 
 print '<table id="table-1" class="noborder" style="width: 100%;" >';
@@ -126,10 +144,10 @@ print '<thead>';
 print '<tr class="liste_titre">';
 
 	$files_fk_user = (isset($MenuMembers) && $MenuMembers >0) ? $langs->trans('ecv_employe').' | '.$langs->trans('ecv_Member') : $langs->trans("ecv_employe");
-	print_liste_field_titre($langs->trans("ecv_ref"),$_SERVER["PHP_SELF"], "rowid", '', '', 'align="center"', $sortfield, $sortorder);
-	print_liste_field_titre($files_fk_user,$_SERVER["PHP_SELF"], "fk_user", '', '', 'align="left"', $sortfield, $sortorder);
-	print_liste_field_titre($langs->trans("ecv_date"),$_SERVER["PHP_SELF"], "date", '', '', 'align="center"', $sortfield, $sortorder);
-	print_liste_field_titre($langs->trans("ecv_modele"),$_SERVER["PHP_SELF"], "module", '', '', 'align="center"', $sortfield, $sortorder);
+	print_liste_field_titre($langs->trans("ecv_ref"),dol_escape_htmltag($_SERVER["PHP_SELF"]), "rowid", '', '', 'align="center"', $sortfield, $sortorder);
+	print_liste_field_titre($files_fk_user,dol_escape_htmltag($_SERVER["PHP_SELF"]), "fk_user", '', '', 'align="left"', $sortfield, $sortorder);
+	print_liste_field_titre($langs->trans("ecv_date"),dol_escape_htmltag($_SERVER["PHP_SELF"]), "datehire", '', '', 'align="center"', $sortfield, $sortorder);
+	print_liste_field_titre($langs->trans("ecv_modele"),dol_escape_htmltag($_SERVER["PHP_SELF"]), "module", '', '', 'align="center"', $sortfield, $sortorder);
 
 print '<th align="center">'.$langs->trans("Action").'</th>';
 
@@ -138,13 +156,13 @@ print '</tr>';
 
 print '<tr class="liste_titre nc_filtrage_tr">';
 
-print '<td align="center"><input style="max-width: 129px;" class="" type="text" class="" id="srch_rowid" name="srch_rowid" value="'.$srch_rowid.'"/></td>';
+print '<td align="center"><input style="max-width: 129px;" class="" type="text" class="" id="srch_rowid" name="srch_rowid" value="'.dol_escape_htmltag($srch_rowid).'"/></td>';
 
 print '<td align="left">'.$cvProfile->select_user($srch_fk_user,'srch_fk_user',1,"rowid","login").'</td>';
 
-print '<td align="center"><input style="max-width: 129px;" class="datepickerecvmod" type="text" class="" id="srch_date" name="srch_date" value="'.$srch_date.'"/></td>';
+print '<td align="center"><input style="max-width: 129px;" class="datepickerecvmod" type="text" class="" id="srch_date" name="srch_date" value="'.dol_escape_htmltag($srch_date).'"/></td>';
 
-print '<td align="center"><input style="max-width: 129px;" class="" type="number" min="1" max="3" step="1" class="" id="srch_module" name="srch_module" value="'.$srch_module.'"/></td>';
+print '<td align="center"><input style="max-width: 129px;" class="" type="number" min="1" max="3" step="1" class="" id="srch_module" name="srch_module" value="'.dol_escape_htmltag($srch_module).'"/></td>';
 
 print '<td align="center">';
 	print '<input type="image" name="button_search" src="'.img_picto($langs->trans("Search"),'search.png','','',1).'" value="'.dol_escape_htmltag($langs->trans("Search")).'" title="'.dol_escape_htmltag($langs->trans("Search")).'">';
@@ -157,6 +175,15 @@ print '</thead><tbody>';
     //$name_cv=['cv_1'=>'Modéle 1','cv_2'=>'Modéle 2','cv_3'=>'Modéle 3'];
     $name_cv=['cv_1'=>$langs->trans('Modéle').' 1','cv_2'=>$langs->trans('Modéle').' 2','cv_3'=>$langs->trans('Modéle').' 3'];
 	if (count($cvProfile->rows) > 0) {
+		// Batch load of linked users / members: one query each, then a hash lookup per row (no query inside the loop).
+	$cvuserids = array(); $cvmemberids = array();
+	foreach ($cvProfile->rows as $r) {
+		if (isset($r->useroradherent) && $r->useroradherent == 'ADHERENT') $cvmemberids[(int) $r->fk_user] = (int) $r->fk_user;
+		else $cvuserids[(int) $r->fk_user] = (int) $r->fk_user;
+	}
+	$cvusers = cvBatchLoadLinkedObjects($db, 'user', $cvuserids);
+	$cvmembers = cvBatchLoadLinkedObjects($db, 'member', $cvmemberids);
+
 	for ($i=0; $i < count($cvProfile->rows) ; $i++) {
 
 
@@ -173,24 +200,25 @@ print '</thead><tbody>';
 
     	if($item->useroradherent == 'ADHERENT'){
     		$adherent_cv = new Adherent($db);
-	        $resfetch = $adherent_cv->fetch($item->fk_user);
-	        if($resfetch) $nameusr = $adherent_cv->getNomUrl(1);
+	        $resfetch = isset($cvmembers[(int) $item->fk_user]);
+	        if($resfetch) $nameusr = $cvmembers[(int) $item->fk_user]->getNomUrl(1);
 	    }else{
-	        $resfetch = $user_cv->fetch($item->fk_user);
-	        if($resfetch) $nameusr = $user_cv->getNomUrl(1);
+	        $resfetch = isset($cvusers[(int) $item->fk_user]);
+	        if($resfetch) $nameusr = $cvusers[(int) $item->fk_user]->getNomUrl(1);
 	    }
 
 		print '<tr '.$bc[$var].' >';
     		print '<td align="center" style="">'; 
-    		print '<a href="'.dol_buildpath('/sghr/cv/card.php?id='.$item->rowid,2).'" >';
-    		print $item->ref;
+    		print '<a href="'.dol_escape_htmltag(dol_buildpath('/sghr/cv/card.php?id='.(int) $item->rowid,2)).'" >';
+    		print dol_escape_htmltag($item->ref);
     		print '</a>';
     		print '</td>';
     		// $user->fetch($item->fk_user);
     		print '<td align="left" style="">'.$nameusr.'</td>';
     		print '<td align="center" style="">'.$date.'</td>';
-    		print '<td align="center" style="">'.$name_cv[$item->module].'</td>';
-			print '<td align="center"><a  href="./card.php?id='.$item->rowid.'&action_export=pdf&id_cv='.$item->module.'" target="_blank" >'.img_mime('test.pdf').'</a></td>';
+    		print '<td align="center" style="">'.dol_escape_htmltag(isset($name_cv[$item->module]) ? $name_cv[$item->module] : $item->module).'</td>';
+			$cvsuffix = (isset($name_cv[$item->module]) && preg_match('/^cv_[123]$/', $item->module)) ? $item->module : 'cv_1';
+			print '<td align="center"><a  href="./card.php?id='.(int) $item->rowid.'&amp;action_export=pdf&amp;id_cv='.$cvsuffix.'&amp;token='.dol_escape_htmltag(newToken()).'" target="_blank" >'.img_mime('test.pdf').'</a></td>';
 		print '</tr>';
 	}
 	}else{
@@ -199,6 +227,8 @@ print '</thead><tbody>';
 
 print '</tbody></table></form>';
 
+
+// cvBatchLoadLinkedObjects() (batch load of users / members) lives in lib/cv.lib.php.
 
 function field($titre,$champ){
 	global $langs;

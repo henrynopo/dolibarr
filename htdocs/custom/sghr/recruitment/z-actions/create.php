@@ -1,22 +1,31 @@
 <?php
 
-    if ($action == 'create' && $request_method === 'POST') {
+    // Fragment of card.php: a direct call loads nothing, and the lib of the helper used below is included explicitly
+    if (!isset($GLOBALS['db']) || !is_object($GLOBALS['db'])) die('Forbidden');
+    dol_include_once('/sghr/recruitment/lib/recrutement.lib.php');
 
+    // card.php already checked the right, the POST method and the CSRF token: the method and token are checked again here
+    if ($action == 'create' && $request_method === 'POST' && verifyToken(GETPOST('token', 'aZ09'))) {
 
-        $label = GETPOST('label');
-        $email = GETPOST('email');
-        $lieu = GETPOST('lieu');
-        $Department = GETPOST('Department');
-        $nb_nouveauemploye = GETPOST('nb_nouveauemploye');
-        $responsable_recrutement = GETPOST('responsable_recrutement');
-        $description = addslashes(GETPOST('description'));
-        $responsable_RH = GETPOST('responsable_RH');
-        $date = GETPOST('date');
-            
-        $date=explode('/',$date);
-        $date=$date[2].'-'.$date[1].'-'.$date[0];
+        // Free text of a form field: the request value as a string, or '' when it is not one (an array would break the SQL escaping)
+        $sghrRequestText = function ($paramname, $check = 'alphanohtml') {
+            $value = GETPOST($paramname, $check);
+            return is_string($value) ? trim($value) : '';
+        };
+
+        $label = $sghrRequestText('label', 'alphanohtml');
+        $email = $sghrRequestText('email', 'alphanohtml');
+        $lieu = (int) GETPOST('lieu', 'int');
+        $Department = (int) GETPOST('Department', 'int');
+        $nb_nouveauemploye = (int) GETPOST('nb_nouveauemploye', 'int');
+        $responsable_recrutement = (int) GETPOST('responsable_recrutement', 'int');
+        $description = $sghrRequestText('description', 'alphanohtml');
+        $responsable_RH = (int) GETPOST('responsable_RH', 'int');
+        // Date of the date picker (day/month/year) as SQL date, '' when absent or invalid
+        $date = recrutement_sql_date($sghrRequestText('date', 'alphanohtml'));
+
         $insert = array(
-            'label'                    =>  addslashes($label),
+            'label'                    =>  $label,
             'lieu'                     =>  $lieu,
             'email'                    =>  $email,
             'date'                     =>  $date,
@@ -26,28 +35,28 @@
             'responsable_recrutement'  =>  $responsable_recrutement,
             'responsable_RH'           =>  $responsable_RH,
             'description'              =>  $description,
-            'entity'                   =>  $conf->entity
+            'entity'                   =>  (int) $conf->entity
         );
+        // Values are escaped by JobPosition::create(), columns of the current entity only
         $avance = $poste->create(1,$insert);
-        $poste->fetch($avance);
         // If no SQL error we redirect to the request card
         if ($avance > 0 ) {
-           
-            header('Location: ./card.php?id='. $avance.'&action=edit');
+
+            header('Location: ./card.php?id='. (int) $avance.'&action=edit');
             exit;
-        } 
+        }
         else {
-            header('Location: card.php?action=request&error=SQL_Create&msg='.$recrutement->error);
+            header('Location: card.php?action=request&error=SQL_Create&msg='.urlencode(implode(', ', $poste->errors)));
             exit;
         }
     }
 
     if($action == "add"){
 
-        print '<form method="post" action="'.$_SERVER["PHP_SELF"].'" enctype="multipart/form-data" class="recrutmodule">';
+        print '<form method="post" action="card.php" enctype="multipart/form-data" class="recrutmodule"><input type="hidden" name="token" value="'.newToken().'">';
 
         print '<input type="hidden" name="action" value="create" />';
-        print '<input type="hidden" name="page" value="'.$page.'" />';
+        print '<input type="hidden" name="page" value="'.(int) $page.'" />';
         print '<div class="fichecenter">';
         print '<div class="fichehalfleft">';
             // print '<div class="titesformsrecru" style=""><b>'.$langs->trans('recrutement').'</b></div>';
@@ -146,7 +155,7 @@
                     print '<td colspan="2" >';
                     print '<br>';
                     print '<a class="butAction" id="validatesumitbutton">'.$langs->trans('Validate').'</a>';
-                    print '<a href="./JobPosition.php?page='.$page.'" class="butAction">'.$langs->trans('Cancel').'</a>';
+                    print '<a href="./index.php?page='.(int) $page.'" class="butAction">'.$langs->trans('Cancel').'</a>';
                     print '<input type="submit" value="'.$langs->trans('Validate').'" name="bouton" class="butAction"  style="display: none;"/>';
                 print '</tr>';
             print '</table>';

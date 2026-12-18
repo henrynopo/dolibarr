@@ -17,14 +17,36 @@ class type_document extends Commonobject{
 		return 1;
     }
 
+	// columns of llx_type_document a create()/update() may write: 'int' => integer, 'text' => escaped string
+	private static function getWritableColumns()
+	{
+		return array('name' => 'text', 'entity' => 'int');
+	}
+
+	// SQL literal of a raw value for a writable column (never pre-escaped by the caller), NULL for an unknown column
+	private function getSqlLiteral($column, $value)
+	{
+		$columns = self::getWritableColumns();
+		if (!isset($columns[$column])) {
+			return 'NULL';
+		}
+		if ($columns[$column] == 'int') {
+			return (string) (int) $value;
+		}
+		return "'".$this->db->escape((string) $value)."'";
+	}
+
 	public function create($echo_sql = 0, $insert = array())
 	{
-		$sql  = "INSERT INTO " . MAIN_DB_PREFIX .get_class($this)." ( ";
+		$sql  = "INSERT INTO " . MAIN_DB_PREFIX .$this->table_element." ( ";
 
+		$sql_column = '';
+		$sql_value = '';
+		$columns = self::getWritableColumns();
 		foreach ($insert as $column => $value) {
-			$alias = (is_numeric($value)) ? "" : "'";
+			if (!is_string($column) || !isset($columns[$column])) continue;
 			$sql_column .= " , `".$column."`";
-			$sql_value .= " , ".$alias.$value.$alias;
+			$sql_value .= " , ".$this->getSqlLiteral($column, $value);
 		}
 
 		$sql .= substr($sql_column, 2)." ) VALUES ( ".substr($sql_value, 2)." )";
@@ -34,28 +56,31 @@ class type_document extends Commonobject{
 			$this->db->rollback();
 			$this->errors[] = 'Error '.get_class($this).' '. $this->db->lasterror();
 			return 0;
-		} 
-		return $this->db->db->insert_id;
+		}
+		return (int) $this->db->last_insert_id($this->table_element);
 	}
 
 	public function update($id, array $data,$echo_sql=0)
 	{
+		global $conf;
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
+		$id = (int) $id;
 		if (!$id || $id <= 0)
 			return false;
 
-        $sql = 'UPDATE ' . MAIN_DB_PREFIX .get_class($this). ' SET ';
+        $sql = 'UPDATE ' . MAIN_DB_PREFIX .$this->table_element. ' SET ';
 
+        $sets = array();
         if (count($data) && is_array($data))
             foreach ($data as $key => $val) {
-                $val = is_numeric($val) ? $val : '"'. $val .'"';
-                $sql .= '`'. $key. '` = '. $val .',';
+				// only the writable columns, each value escaped; the row stays in its entity
+				if (!is_string($key) || $key == 'entity' || !isset(self::getWritableColumns()[$key])) continue;
+                $sets[] = '`'. $key. '` = '.$this->getSqlLiteral($key, $val);
             }
-
-        $sql  = substr($sql, 0, -1);
-        $sql .= ' WHERE rowid = ' . $id;
-        // die($sql);
+		if (empty($sets)) return false;
+		$sql .= implode(', ', $sets);
+        $sql .= ' WHERE rowid = ' . $id.' AND entity = '.(int) $conf->entity;
 
         $resql = $this->db->query($sql);
 
@@ -69,9 +94,10 @@ class type_document extends Commonobject{
 
 	public function delete($echo_sql=0)
 	{
+		global $conf;
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
-		$sql 	= 'DELETE FROM ' . MAIN_DB_PREFIX .get_class($this).' WHERE rowid = ' . $this->rowid;
+		$sql 	= 'DELETE FROM ' . MAIN_DB_PREFIX .$this->table_element.' WHERE rowid = ' . ((int) $this->rowid).' AND entity = '.(int) $conf->entity;
 		$resql 	= $this->db->query($sql);
 		
 		if (!$resql) {
@@ -90,17 +116,19 @@ class type_document extends Commonobject{
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
 		$sql = "SELECT * FROM ";
-		$sql .= MAIN_DB_PREFIX .get_class($this);
-		$sql .= ' WHERE entity='.$conf->entity;
+		$sql .= MAIN_DB_PREFIX .$this->table_element;
+		$sql .= ' WHERE entity='.(int) $conf->entity;
 
 		if (!empty($filter)) {
 			$sql .= " ".$filter;
 		}
-		
+
 		if (!empty($sortfield)) {
 			$sql .= $this->db->order($sortfield, $sortorder);
 		}
 
+		$limit = (int) $limit;
+		$offset = (int) $offset;
 		if (!empty($limit)) {
 			if($offset==1)
 				$sql .= " limit ".$limit;
@@ -142,8 +170,8 @@ class type_document extends Commonobject{
 		global $conf;
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
-		$sql = 'SELECT * FROM ' . MAIN_DB_PREFIX .get_class($this). ' WHERE rowid = ' . $id;
-		$sql .= ' AND entity='.$conf->entity;
+		$sql = 'SELECT * FROM ' . MAIN_DB_PREFIX .$this->table_element. ' WHERE rowid = ' . ((int) $id);
+		$sql .= ' AND entity='.(int) $conf->entity;
 
 		$resql = $this->db->query($sql);
 		if ($resql) {
@@ -180,11 +208,24 @@ class type_document extends Commonobject{
 	    $nodatarole = '';
 	    $id = (!empty($id)) ? $id : $name;
 
-	    $moreforfilter.='<select width="100%" '.$attr.' class="flat" id="select_'.$id.'" name="'.$name.'">';
+	    // only these columns may be read and displayed
+	    $allowedcolumns = array('rowid', 'name', 'entity');
+	    if (!in_array($val, $allowedcolumns, true)) $val = 'rowid';
+	    if (!in_array($opt, $allowedcolumns, true)) $opt = 'name';
+
+	    // ids are letters only, $attr keeps its boolean attributes only (the name is also used in the css selector below)
+	    $id = preg_replace('/[^a-zA-Z0-9_\-]/', '_', (string) $id);
+	    $name = preg_replace('/[^a-zA-Z0-9_\-]/', '_', (string) $name);
+	    $attrhtml = '';
+	    foreach (array('disabled', 'readonly', 'required', 'multiple') as $flag) {
+	    	if (preg_match('/\b'.$flag.'\b/i', (string) $attr)) $attrhtml .= ' '.$flag;
+	    }
+
+	    $moreforfilter.='<select width="100%"'.$attrhtml.' class="flat" id="select_'.dol_escape_htmltag($id).'" name="'.dol_escape_htmltag($name).'">';
 	    if ($showempty) $moreforfilter.='<option value="0">&nbsp;</option>';
 
-    	$sql = "SELECT ".$val.",".$opt." FROM ".MAIN_DB_PREFIX.get_class($this);
-		$sql .= ' WHERE entity='.$conf->entity;
+    	$sql = "SELECT ".$val.",".$opt." FROM ".MAIN_DB_PREFIX.$this->table_element;
+		$sql .= ' WHERE entity='.(int) $conf->entity;
 		//echo $sql."<br>";
     	$resql = $this->db->query($sql);
 
@@ -192,15 +233,16 @@ class type_document extends Commonobject{
 			$num = $this->db->num_rows($resql);
 
 			while ($obj = $this->db->fetch_object($resql)) {
-				$moreforfilter.='<option value="'.$obj->$val.'"';
-	            if ($obj->$val == $selected) $moreforfilter.=' selected';
-	            $moreforfilter.='>'.$obj->$opt.'</option>';
+				$optionvalue = ($val == 'rowid' || $val == 'entity') ? (string) (int) $obj->$val : (string) $obj->$val;
+				$moreforfilter.='<option value="'.dol_escape_htmltag($optionvalue).'"';
+	            if ($optionvalue === (string) $selected) $moreforfilter.=' selected';
+	            $moreforfilter.='>'.dol_escape_htmltag((string) $obj->$opt).'</option>';
 			}
 			$this->db->free($resql);
 		}
 
 	    $moreforfilter.='</select>';
-	    $moreforfilter.='<style>#s2id_select_'.$name.'{ width: 100% !important;}</style>';
+	    $moreforfilter.='<style>#s2id_select_'.dol_escape_htmltag($name).'{ width: 100% !important;}</style>';
 	    return $moreforfilter;
 	}
 
@@ -234,7 +276,7 @@ class type_document extends Commonobject{
             $result .= $linkstart;
             if ($withpicto) 
                 $result.= '<img height="16" src="'.DOL_URL_ROOT.'/type_document/img/object_type_document.png" >&nbsp;';
-            if ($withpicto != 2) $result.= $this->name;
+            if ($withpicto != 2) $result.= dol_escape_htmltag($this->name);
         }
 
         $result .= $linkend;
@@ -252,15 +294,16 @@ class type_document extends Commonobject{
     public function getcountrows(){
         global $conf;
         $tot = 0;
-        $sql = "SELECT COUNT(rowid) as tot FROM ".MAIN_DB_PREFIX.get_class($this);
-		$sql .= ' WHERE entity='.$conf->entity;
+        $sql = "SELECT COUNT(rowid) as tot FROM ".MAIN_DB_PREFIX.$this->table_element;
+		$sql .= ' WHERE entity='.(int) $conf->entity;
         $resql = $this->db->query($sql);
 
         if($resql){
-            while ($obj = $this->db->fetch_object($resql)) 
+            if ($obj = $this->db->fetch_object($resql))
             {
-                $tot = $obj->tot;
+                $tot = (int) $obj->tot;
             }
+            $this->db->free($resql);
         }
         return $tot;
     }
@@ -279,39 +322,16 @@ class type_document extends Commonobject{
 
     public function getYears($debut="debut")
     {
-        global $conf;
-        $sql = 'SELECT YEAR('.$debut.') as years FROM ' . MAIN_DB_PREFIX.get_class($this);
-		$sql .= ' WHERE entity='.$conf->entity;
-        $resql = $this->db->query($sql);
-        $years = array();
-        if ($resql) {
-            $num = $this->db->num_rows($resql);
-            while ($obj = $this->db->fetch_object($resql)) {
-                $years[$obj->years] = $obj->years;
-            }
-            $this->db->free($resql);
-        }
-
-        return $years;
+        // llx_type_document has no date column (rowid, name, entity): there is no year to list,
+        // and no caller value is put into SQL any more
+        return array();
     }
 
 
     public function getmonth($year)
     {
-        global $conf;
-        $sql = 'SELECT MONTH(debut) as years FROM ' . MAIN_DB_PREFIX.get_class($this).' WHERE YEAR(debut) = '.$year;
-		$sql .= ' AND entity='.$conf->entity;
-        $resql  = $this->db->query($sql);
-        $years = array();
-        if ($resql) {
-            $num = $this->db->num_rows($resql);
-            while ($obj = $this->db->fetch_object($resql)) {
-                $years[$obj->years] = $obj->years;
-            }
-            $this->db->free($resql);
-        }
-
-        return $years;
+        // llx_type_document has no date column (rowid, name, entity): there is no month to list
+        return array();
     }
 } 
 

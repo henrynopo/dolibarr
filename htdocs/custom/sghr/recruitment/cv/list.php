@@ -5,6 +5,7 @@ if (! $res && file_exists("../../../../main.inc.php")) $res=@include("../../../.
 if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../../../../main.inc.php"); // sghr deeper
 if (! $res && file_exists("../../main.inc.php")) $res=@include("../../main.inc.php");       // For root directory
 if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main.inc.php"); // For "custom" 
+if (! $res) { die('Include of main fails'); }
 
 
 dol_include_once('/sghr/recruitment/class/JobPosition.class.php');
@@ -25,46 +26,51 @@ $cv        = new cv_recrutement($db);
 $form           = new Form($db);
 
 $var 				= true;
-$sortfield 			= ($_GET['sortfield']) ? $_GET['sortfield'] : "rowid";
-$sortorder 			= ($_GET['sortorder']) ? $_GET['sortorder'] : "DESC";
-$id 				= (int) $_GET['id'];
-$action   			= $_GET['action'];
+$sortfield 			= (in_array(GETPOST('sortfield', 'aZ09'), array('rowid', 'nom', 'type', 'date', 'candidature', 'poste'), true) ? GETPOST('sortfield', 'aZ09') : "rowid");
+$sortorder 			= preg_match('/^(asc|desc)$/i', GETPOST('sortorder', 'aZ09')) ? strtoupper(GETPOST('sortorder', 'aZ09')) : "DESC";
+$id 				= (int) GETPOST('id', 'int');
+$action   			= GETPOST('action', 'aZ09');
 
-if (!$user->rights->sghr->rec->read) {
+// Entry gate: module enabled, internal user, recruitment read right
+if (!isModEnabled('sghr') || (empty($user->id) || $user->socid > 0) || (!$user->admin && !$user->hasRight('sghr', 'rec', 'read'))) {
 	accessforbidden();
 }
 
 
-$srch_poste       = GETPOST('srch_poste');
-$srch_type 		  = GETPOST('srch_type');
-$srch_date 		  = GETPOST('srch_date');
-$srch_nom 		  = GETPOST('srch_nom');
-$srch_date 		  = GETPOST('srch_date');
-$srch_poste       = GETPOST('srch_poste');
-$srch_candidature = GETPOST('srch_candidature');
+$srch_poste       = (int) GETPOST('srch_poste', 'int');
+$srch_type 		  = (in_array(GETPOST('srch_type', 'aZ09'), array('url', 'fichier'), true) ? GETPOST('srch_type', 'aZ09') : '');
+$srch_date 		  = GETPOST('srch_date', 'alpha');
+$srch_nom 		  = GETPOST('srch_nom', 'alpha');
+$srch_date 		  = GETPOST('srch_date', 'alpha');
+$srch_poste       = (int) GETPOST('srch_poste', 'int');
+$srch_candidature = (int) GETPOST('srch_candidature', 'int');
+// Context of the page (job position / candidature), only used for the tabs and the hidden fields of the filter form
+$poste = (int) GETPOST('poste', 'int');
+$candidature = (int) GETPOST('candidature', 'int');
+$id_candidature = (!empty($candidature) ? $candidature : $srch_candidature);
 
 
 
+$filter = ''; // list filter, built only from cast/escaped request values below
 // die($id_poste);
-$date=explode('/', $srch_date);
-$date=$date[2].'-'.$date[1].'-'.$date[0];
+$date = recrutement_sql_date($srch_date); // 'Y-m-d', or '' when the posted value is not a valid date
 
-$filter .= (!empty($srch_nom)) ? " AND nom LIKE '%".$srch_nom."%'" : "";
+$filter .= (!empty($srch_nom)) ? " AND nom LIKE '%".recrutement_sql_like($srch_nom)."%'" : "";
 
-$filter .= (!empty($srch_type)) ? " AND type LIKE '%".$srch_type."%'" : "";
+$filter .= (!empty($srch_type)) ? " AND type = '".$db->escape($srch_type)."'" : "";
 
-$filter .= (!empty($srch_candidature)) ? " AND candidature = ".$srch_candidature."" : "";
+$filter .= (!empty($srch_candidature)) ? " AND candidature = ".(int) $srch_candidature."" : "";
 
-$filter .= (!empty($srch_poste)) ? " AND candidature IN (SELECT rowid FROM ".MAIN_DB_PREFIX."Candidate WHERE poste = ".$srch_poste.") " : "";
+$filter .= (!empty($srch_poste)) ? " AND candidature IN (SELECT rowid FROM ".MAIN_DB_PREFIX."Candidate WHERE poste = ".(int) $srch_poste." AND entity = ".(int) $conf->entity.") " : "";
 
-$filter .= (!empty($srch_date)) ? " AND CAST(date as date) = '".$date."' " : "";
+$filter .= (!empty($date)) ? " AND CAST(date as date) = '".$date."' " : "";
 
 
 // echo $filter;die();
 
 $limit 	= $conf->liste_limit+1;
 
-$page 	= GETPOST("page",'int');
+$page 	= (int) GETPOST("page",'int');
 $page = is_numeric($page) ? $page : 0;
 $page = $page == -1 ? 0 : $page;
 $offset = $limit * $page;
@@ -85,10 +91,37 @@ if (GETPOST("button_removefilter_x") || GETPOST("button_removefilter") || $page 
 // echo $filter; die();
 
 $nbrtotal = $cv->fetchAll($sortorder, $sortfield, $limit, $offset, $filter);
+// Candidates and job positions of the listed CVs, loaded in ONE query each (no fetch() inside the display loops)
+$cand_rows = array();
+$poste_rows = array();
+$cand_ids = array();
+$poste_ids = array();
+if (is_array($cv->rows)) {
+	foreach ($cv->rows as $cv_item) {
+		if ((int) $cv_item->candidature > 0) $cand_ids[(int) $cv_item->candidature] = (int) $cv_item->candidature;
+		if ((int) $cv_item->poste > 0) $poste_ids[(int) $cv_item->poste] = (int) $cv_item->poste;
+	}
+}
+if (!empty($cand_ids)) {
+	$cand_tmp = new Candidate($db);
+	if ($cand_tmp->fetchAll('', '', 0, 0, ' AND rowid IN ('.implode(',', $cand_ids).')') > 0 && is_array($cand_tmp->rows)) {
+		foreach ($cand_tmp->rows as $cand_row) {
+			$cand_rows[(int) $cand_row->rowid] = $cand_row;
+			if ((int) $cand_row->poste > 0) $poste_ids[(int) $cand_row->poste] = (int) $cand_row->poste;
+		}
+	}
+}
+if (!empty($poste_ids)) {
+	$poste_tmp = new JobPosition($db);
+	if ($poste_tmp->fetchAll('', '', 0, 0, ' AND rowid IN ('.implode(',', $poste_ids).')') > 0 && is_array($poste_tmp->rows)) {
+		foreach ($poste_tmp->rows as $poste_row) $poste_rows[(int) $poste_row->rowid] = $poste_row;
+	}
+}
+$cand_obj = new Candidate($db); // reusable instance, only used to render the candidate link (no query)
 // print_r($cv->rows);die();
 $morejs  = array();
 llxHeader(array(), $modname,'','','','',$morejs,0,0);
-print_barre_liste($modname, $page, $_SERVER["PHP_SELF"], "", $sortfield, $sortorder, "", $nbrtotal, $nbrtotalnofiltr);
+print_barre_liste($modname, $page, dol_escape_htmltag($_SERVER["PHP_SELF"]), "", $sortfield, $sortorder, "", $nbrtotal, $nbrtotalnofiltr);
 if($poste){
 	$id_general=$poste;
 }elseif($candidature){
@@ -98,7 +131,7 @@ if(!empty($id_general)){
 
 	$head = menu_candidature($id_general);
 	if($action != 'add'){
-	    dol_fiche_head(
+	    print dol_get_fiche_head(
 	        $head,
 	        'cv',
 	        '', 
@@ -114,7 +147,7 @@ print '<div style="float: left; margin-bottom: 8px; width:100%">';
 		print '<a class="icon_list" data-type="list"> <img  src="'.dol_buildpath('/sghr/recruitment/img/list.png',2).'" style="height:30px" id="list" ></a>';
 		print '<a class="icon_list" data-type="grid"> <img src="'.dol_buildpath('/sghr/recruitment/img/grip.png',2).'" style="height:30px" id="grid" ></a> ';
 		if($candidature){
-			print '<a href="card.php?action=add&candidature='.$candidature.'" class="butAction" id="add">'.$langs->trans("Add").'</a>';
+			print '<a href="card.php?action=add&candidature='.(int) $candidature.'" class="butAction" id="add">'.$langs->trans("Add").'</a>';
 		}
 	print '</div>';
 print '</div>';
@@ -123,13 +156,13 @@ print '</div>';
 
 
 print '<div  class="list" style="width:100% !important;">';
-	print '<form method="get" action="'.$_SERVER["PHP_SELF"].'?candidature='.$id_candidature.'">'."\n";
-		print '<input name="pagem" type="hidden" value="'.$page.'">';
-		print '<input name="offsetm" type="hidden" value="'.$offset.'">';
-		print '<input name="limitm" type="hidden" value="'.$limit.'">';
-		print '<input name="filterm" type="hidden" value="'.$filter.'">';
-		print '<input name="poste" type="hidden" value="'.$poste.'">';
-		print '<input name="candidature" type="hidden" value="'.$id_candidature.'">';
+	print '<form method="get" action="'.dol_escape_htmltag($_SERVER["PHP_SELF"]).'?candidature='.(int) $id_candidature.'">'."\n";
+		print '<input name="pagem" type="hidden" value="'.(int) $page.'">';
+		print '<input name="offsetm" type="hidden" value="'.(int) $offset.'">';
+		print '<input name="limitm" type="hidden" value="'.(int) $limit.'">';
+		print '<input name="filterm" type="hidden" value="'.dol_escape_htmltag($filter).'">';
+		print '<input name="poste" type="hidden" value="'.(int) $poste.'">';
+		print '<input name="candidature" type="hidden" value="'.(int) $id_candidature.'">';
 		print '<input name="type" type="hidden" value="list">';
 
 		print '<table id="table-1" class="noborder tablerecrutement" style="width: 100%;" >';
@@ -137,11 +170,11 @@ print '<div  class="list" style="width:100% !important;">';
 
 			print '<tr class="liste_titre">';
 				
-				print_liste_field_titre($langs->trans("nom"),$_SERVER["PHP_SELF"], "nom", '', '', 'align="left"', $sortfield, $sortorder);
-				print_liste_field_titre($langs->trans("poste"),$_SERVER["PHP_SELF"], "", '', '', 'align="left"', $sortfield, $sortorder);
-				print_liste_field_titre($langs->trans("candidature"),$_SERVER["PHP_SELF"], "candidature", '', '', 'align="center"', $sortfield, $sortorder);
-				print_liste_field_titre($langs->trans("type"),$_SERVER["PHP_SELF"], "type", '', '', 'align="center"', $sortfield, $sortorder);
-				print_liste_field_titre($langs->trans("date"),$_SERVER["PHP_SELF"], "date", '', '', 'align="center"', $sortfield, $sortorder);
+				print_liste_field_titre($langs->trans("nom"),dol_escape_htmltag($_SERVER["PHP_SELF"]), "nom", '', '', 'align="left"', $sortfield, $sortorder);
+				print_liste_field_titre($langs->trans("poste"),dol_escape_htmltag($_SERVER["PHP_SELF"]), "", '', '', 'align="left"', $sortfield, $sortorder);
+				print_liste_field_titre($langs->trans("candidature"),dol_escape_htmltag($_SERVER["PHP_SELF"]), "candidature", '', '', 'align="center"', $sortfield, $sortorder);
+				print_liste_field_titre($langs->trans("type"),dol_escape_htmltag($_SERVER["PHP_SELF"]), "type", '', '', 'align="center"', $sortfield, $sortorder);
+				print_liste_field_titre($langs->trans("date"),dol_escape_htmltag($_SERVER["PHP_SELF"]), "date", '', '', 'align="center"', $sortfield, $sortorder);
 				print '<th align="center">'.$langs->trans("Action").'</th>';
 
 			print '</tr>';
@@ -150,7 +183,7 @@ print '<div  class="list" style="width:100% !important;">';
 
 				// print '<td align="center"><input style="max-width: 129px;" class="" type="text" class="" id="srch_rowid" name="srch_rowid" value="'.$srch_rowid.'"/></td>';
 
-				print '<td align="left"><input class="" type="text" class="" id="srch_nom" name="srch_nom" value="'.$srch_nom.'"  /></td>';
+				print '<td align="left"><input class="" type="text" class="" id="srch_nom" name="srch_nom" value="'.dol_escape_htmltag($srch_nom).'"  /></td>';
 				print '<td align="left">'.$JobPosition->select_postes($srch_poste,'srch_poste').'</td>';
 
 				print '<td align="center">'.$Candidate->select_candidatures($srch_candidature,'srch_candidature').'</td>';
@@ -164,7 +197,7 @@ print '<div  class="list" style="width:100% !important;">';
 					print '</select>';
 				print '</td>';
 
-				print '<td align="center"><input style="max-width: 129px;" class="datepickerncon" type="text"  id="srch_date" name="srch_date" value="'.$srch_date.'"  /></td>';
+				print '<td align="center"><input style="max-width: 129px;" class="datepickerncon" type="text"  id="srch_date" name="srch_date" value="'.dol_escape_htmltag($srch_date).'"  /></td>';
 
 				print '<td align="center">';
 					print '<input type="image" name="button_search"  src="'.img_picto($langs->trans("Search"),'search.png','','',1).'" value="'.dol_escape_htmltag($langs->trans("Search")).'" title="'.dol_escape_htmltag($langs->trans("Search")).'">';
@@ -175,6 +208,7 @@ print '<div  class="list" style="width:100% !important;">';
 			print '</thead>';
 			print '<tbody>';
 				$colspn = 7;
+					$bc = array(0 => 'class="impair"', 1 => 'class="pair"');
 				if (count($cv->rows) > 0) {
 					for ($i=0; $i < count($cv->rows) ; $i++) {
 						$var = !$var;
@@ -186,39 +220,37 @@ print '<div  class="list" style="width:100% !important;">';
 				    	// print_r('<br>');
 						print '<tr '.$bc[$var].' >';
 				    		print '<td align="left" style="">'; 
-				    		print '<a href="'.dol_buildpath('/sghr/recruitment/cv/card.php?id='.$item->rowid.'&candidature='.$id_candidature,2).'" >';
-					    		print $item->nom;
+				    		print '<a href="'.dol_buildpath('/sghr/recruitment/cv/card.php?id='.(int) $item->rowid.'&candidature='.(int) $id_candidature,2).'" >';
+					    		print dol_escape_htmltag($item->nom);
 				    		print '</a>';
 				    		print '</td>';
 
 				    		print '<td align="left" style="">';
-				    			$candidature  = new Candidate($db);
+				    			$cand = isset($cand_rows[(int) $item->candidature]) ? $cand_rows[(int) $item->candidature] : null;
 				    			if($item->candidature){
-							    	$candidature->fetch($item->candidature);
-							    	if($candidature->poste){
-							    		$poste = new JobPosition($db);
-								    	$poste->fetch($candidature->poste);
-						    			print '<a href="'.dol_buildpath('/sghr/recruitment/card.php?id='.$candidature->poste,2).'"> '.$poste->label.' </a>';
+							    								    	if($cand && $cand->poste){
+							    										    	$poste = isset($poste_rows[(int) $cand->poste]) ? $poste_rows[(int) $cand->poste] : null;
+						    			print '<a href="'.dol_buildpath('/sghr/recruitment/card.php?id='.(int) $cand->poste,2).'"> '.($poste ? dol_escape_htmltag($poste->label) : (int) $cand->poste).' </a>';
 							    	}
 				    			}
 				    		print '</td>';
 
 				    		print '<td align="center" style="">';
 				    			if($item->candidature){
-							    	$candidature->fetch($item->candidature);
-							    	print $candidature->getNomUrl();
+							    								    	$cand_obj->id = (int) $cand->rowid; $cand_obj->rowid = (int) $cand->rowid; $cand_obj->nom = $cand->nom; $cand_obj->prenom = $cand->prenom;
+					    			print $cand_obj->getNomUrl();
 			    				}
 				    		print '</td>';
-							print '<td align="center">'.$langs->trans($item->type).'</td>';
+							print '<td align="center">'.dol_escape_htmltag($langs->trans($item->type)).'</td>';
 							print '<td align="center">'.$date.'</td>';
 							print '<td align="center">';
 								if($item->type == 'fichier'){
 
-								 	$minifile = getImageFileNameForSize($item->fichier, '');  
-                                    print ' <a href="'.DOL_URL_ROOT.'/document.php?modulepart=recrutement&file=Candidate/'.$item->candidature.'/cv/'.$item->rowid.'/'.$minifile.'"  title="'.$minifile.'">'.img_mime('test.pdf').'</a>' ;
+								 	$minifile = dol_escape_htmltag(getImageFileNameForSize($item->fichier, ''));  
+                                    print ' <a href="'.recrutement_cv_url($item).'"  title="'.$minifile.'" rel="noopener">'.img_mime('test.pdf').'</a>' ;
 
 								}elseif($item->type == 'url'){
-									print '<a  href="'.$item->fichier.'" target="_blank"  name="action"  ><img alt="Photo" style="height:20px; max-width: 20px;" src="'.dol_buildpath('/sghr/recruitment/img/url.png',2).'" ></a>';
+									print '<a  href="'.dol_escape_htmltag(recrutement_safe_url($item->fichier)).'" target="_blank" rel="noopener noreferrer" name="action"  ><img alt="Photo" style="height:20px; max-width: 20px;" src="'.dol_buildpath('/sghr/recruitment/img/url.png',2).'" ></a>';
 								}
 							print '</td>';
 						print '</tr>';
@@ -250,8 +282,7 @@ print '<div class="board" style="display: inline-block;width:100% !important; di
 
 			       				print '<div class="imagecontainer">';
 				       				if($item->type =='fichier'){
-										$upload_dir = $conf->recrutement->dir_output.'/Candidate/'.$item->candidature.'/cv/'.$id.'/';
-						                $array_img=[
+																                $array_img=[
 			                                'pdf'   => dol_buildpath('/sghr/recruitment/images/pdf.png',2),
 			                                'doc'   => dol_buildpath('/sghr/recruitment/images/doc.png',2),
 			                                'docx'  => dol_buildpath('/sghr/recruitment/images/doc.png',2),
@@ -259,18 +290,18 @@ print '<div class="board" style="display: inline-block;width:100% !important; di
 			                                'pptx'  => dol_buildpath('/sghr/recruitment/images/ppt.png',2),
 			                                'xls'   => dol_buildpath('/sghr/recruitment/images/xls.png',2),
 			                                'xlsx'  => dol_buildpath('/sghr/recruitment/images/xls.png',2),
-			                                'txt'   => dol_buildpath('/sghr/recruitment/images/txt.png',2),
+			                                'txt'   => dol_buildpath('/sghr/recruitment/images/text.png',2),
 			                                'sans'  => dol_buildpath('/sghr/recruitment/images/sans.png',2),
 			                            ];
 			                            
 			                            $ext = explode(".",$item->fichier);
 			                            $ext = $ext[count($ext) - 1];
 
-		                                $minifile = getImageFileNameForSize($item->fichier, '');  
+		                                $minifile = dol_escape_htmltag(getImageFileNameForSize($item->fichier, ''));  
 
 		                                if(in_array($ext, ['png','jpeg','jpg','gif','tif'])){
 		                                	// print '<img alt="Photo" style="height:80px; max-width: 90px;" src="'.$upload_dir.$minifile.'" >';
-		                                        print '<img class="photo" style="height:80px; max-width: 90px;" src="'.DOL_URL_ROOT.'/viewimage.php?modulepart=recrutement&entity='.(!empty($object->entity)?$object->entity:$conf->entity).'&file=Candidate/'.$item->candidature.'/cv/'.$item->rowid.'/'.$minifile.'&perm=download" border="0" name="image" >';
+		                                        print '<img class="photo" style="height:80px; max-width: 90px;" src="'.recrutement_cv_url($item, 1).'" border="0" name="image" >';
 		                                }
 		                                else{
 		                                    if(array_key_exists($ext, $array_img)){
@@ -291,14 +322,13 @@ print '<div class="board" style="display: inline-block;width:100% !important; di
 			       				print '</div>';
 
 			       				print '<div class="detailcontainer">';
-			       					print '<div ><a href="'.dol_buildpath('recruitment/cv/card.php?id='.$item->rowid,2).'"><strong>'.$item->nom.'</strong></a></div>';
-			       					if($item->poste){
-				       					$JobPosition->fetch($item->poste);
-				       					print '<div class="txt"> <strong>'.$langs->trans('PosteOccupe').': </strong>'.$JobPosition->label.'</div>';
+			       					print '<div ><a href="'.dol_buildpath('/sghr/recruitment/cv/card.php?id='.(int) $item->rowid,2).'"><strong>'.dol_escape_htmltag($item->nom).'</strong></a></div>';
+			       					if($item->poste && isset($poste_rows[(int) $item->poste])){
+				       									       					print '<div class="txt"> <strong>'.$langs->trans('PosteOccupe').': </strong>'.dol_escape_htmltag($poste_rows[(int) $item->poste]->label).'</div>';
 			       					}
 			       					if($item->candidature){
-			       						$Candidate->fetch($item->candidature);
-				       					print '<div class="txt"> <strong>'.$langs->trans('candidat').': </strong>'.$Candidate->sujet.'</div>';
+			       						$cand = isset($cand_rows[(int) $item->candidature]) ? $cand_rows[(int) $item->candidature] : null;
+				       					print '<div class="txt"> <strong>'.$langs->trans('candidat').': </strong>'.($cand ? dol_escape_htmltag($cand->sujet) : '').'</div>';
 			       					}
 			       					$date=explode('-', $item->date);
 			       					$date=$date[2].'/'.$date[1].'/'.$date[0];

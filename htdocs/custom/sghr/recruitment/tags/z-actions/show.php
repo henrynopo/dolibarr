@@ -1,24 +1,26 @@
 <?php
+// Fragment of a card page (included after its gate): never a direct entry point
+if (!isset($GLOBALS['db']) || !is_object($GLOBALS['db'])) die('Forbidden');
 
-if ($action == 'confirm_delete' && GETPOST('confirm') == 'yes' ) {
+if ($action == 'confirm_delete' && GETPOST('confirm', 'aZ09') == 'yes' ) {
     
     if (!$id || $id <= 0) {
-        header('Location: ./card.php?action=request&error=dalete_failed&id='.$id);
+        header('Location: ./card.php?action=request&error=dalete_failed&id='.(int) $id);
         exit;
     }
 
-    $page  = GETPOST('page');
+    $page  = (int) GETPOST('page', 'int');
 
     $etiquette->fetch($id);
 
     $error = $etiquette->delete();
 
     if ($error == 1) {
-        header('Location: index.php?delete='.$id.'&page='.$page);
+        header('Location: index.php?delete='.(int) $id.'&page='.(int) $page);
         exit;
     }
     else {      
-        header('Location: card.php?delete=1&page='.$page);
+        header('Location: card.php?delete=1&page='.(int) $page);
         exit;
     }
 }
@@ -36,7 +38,8 @@ if( ($id && empty($action)) || $action == "delete" ){
 
 
     if($action == "delete"){
-        print $form->formconfirm("card.php?id=".$id."&page=".$page,$langs->trans('Confirmation') , $langs->trans('msgconfirmdelet'),"confirm_delete", 'index.php?page='.$page, 0, 1);
+        // No ajax confirm: the ajax dialog sends the deletion as GET, the handler only accepts POST (with token)
+        print $form->formconfirm("card.php?id=".(int) $id."&page=".(int) $page, dol_escape_htmltag($langs->trans('Confirmation')) , dol_escape_htmltag($langs->trans('msgconfirmdelet')), "confirm_delete", '', 0, 0);
     }
 
     // if (!$user->rights->avancementtravaux->lire) {
@@ -48,21 +51,21 @@ if( ($id && empty($action)) || $action == "delete" ){
    
     // $extrafields = new ExtraFields($db);
     // $extralabels=$extrafields->fetch_name_optionals_label($item->table_element);
-    print '<form method="post" action="'.$_SERVER["PHP_SELF"].'" class="ettiq_recrut">';
+    print '<form method="post" action="'.dol_escape_htmltag($_SERVER["PHP_SELF"]).'" class="ettiq_recrut"><input type="hidden" name="token" value="'.newToken().'">';
 
     print '<input type="hidden" name="confirm" itemue="no" id="confirm" />';
-    print '<input type="hidden" name="id" value="'.$id.'" />';
-    print '<input type="hidden" name="page" value="'.$page.'" />';
+    print '<input type="hidden" name="id" value="'.(int) $id.'" />';
+    print '<input type="hidden" name="page" value="'.(int) $page.'" />';
     print '<table class="border" width="100%">';
 
         print '<tbody>';
             print '<tr>';
-                print '<td style="width:20% !important">'.$langs->trans('label_etiquette');
-                print '<td style="width:80% !important">'.$item->label.'</td>';
+                print '<td style="width:20% !important">'.$langs->trans('label_etiquette').'</td>';
+                print '<td style="width:80% !important">'.dol_escape_htmltag($item->label).'</td>';
             print '</tr>';
             print '<tr>';
-                print '<td >'.$langs->trans('color');
-                print '<td><span class="ettiq" style="background-color:'.$item->color.';">'.$item->color.'</span></td>';
+                print '<td >'.$langs->trans('color').'</td>';
+                print '<td><span class="ettiq" style="background-color:'.recrutement_css_color($item->color).';">'.dol_escape_htmltag($item->color).'</span></td>';
             print '</tr>';
       
         print '</tbody>';
@@ -74,9 +77,9 @@ if( ($id && empty($action)) || $action == "delete" ){
     print '<tr>';
         print '<td colspan="2" >';
             print '<br>';
-            print '<a href="./card.php?id='.$id.'&action=edit" class="butAction">'.$langs->trans('Modify').'</a>';
-            print '<a href="./card.php?id='.$id.'&action=delete" class="butActionBTNC butActionDelete">'.$langs->trans('Delete').'</a>';
-            print '<a href="./index.php?page='.$page.'" class="butAction">'.$langs->trans('Cancel').'</a>';
+            print '<a href="./card.php?id='.(int) $id.'&action=edit" class="butAction">'.$langs->trans('Modify').'</a>';
+            print '<a href="./card.php?id='.(int) $id.'&action=delete" class="butActionBTNC butActionDelete">'.$langs->trans('Delete').'</a>';
+            print '<a href="./index.php?page='.(int) $page.'" class="butAction">'.$langs->trans('Cancel').'</a>';
         print '</td>';
     print '</tr>';
     print '</table>';

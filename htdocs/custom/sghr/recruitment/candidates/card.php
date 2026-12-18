@@ -1,15 +1,19 @@
-<?php 
+<?php
 
-if (!defined('NOTOKENRENEWAL'))  define('NOTOKENRENEWAL', 1);
-if (!defined('NOCSRFCHECK'))     define('NOCSRFCHECK', 1);
+// CSRF: every state-changing action below is checked with verifyToken() (NOCSRFCHECK removed)
 
 $res=0;
 if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main.inc.php"); // sghr subdir depth
 if (! $res && file_exists("../../../../main.inc.php")) $res=@include("../../../../main.inc.php"); // sghr sub-subdir depth
 if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../../../../main.inc.php"); // sghr deeper
 if (! $res && file_exists("../../main.inc.php")) $res=@include("../../main.inc.php");       // For root directory
-if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main.inc.php"); // For " 
+if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main.inc.php"); // For "
+if (! $res) { die('Include of main fails'); }
+// Entry gate: module enabled, internal user and recruitment read right, before any data is read
+if (!isModEnabled('sghr') || empty($user->id) || $user->socid > 0) accessforbidden();
+if (!$user->admin && !$user->hasRight('sghr', 'rec', 'read')) accessforbidden();
 
+dol_include_once('/sghr/lib/sghr.lib.php');        // verifyToken(), sghr_user_has_right()
 dol_include_once('/sghr/recruitment/class/Candidate.class.php');
 dol_include_once('/sghr/recruitment/class/CandidateStage.class.php');
 dol_include_once('/sghr/recruitment/class/Department.class.php');
@@ -26,6 +30,7 @@ include_once DOL_DOCUMENT_ROOT.'/core/class/doleditor.class.php';
 require_once DOL_DOCUMENT_ROOT.'/contact/class/contact.class.php';
 
 $langs->loadLangs(array('recrutement','users'));
+$langs->load('sghr@sghr');    // InvalidToken
 $modname = $langs->trans("candidature");
 
 // Initial Objects
@@ -44,11 +49,11 @@ $etapes       = new CandidateStage($db);
 $user_        = new User($db);
 
 // Get parameters
-$etat         = GETPOST('etat', 'alpha');
-$request_method = $_SERVER['REQUEST_METHOD'];
-$action         = GETPOST('action', 'alpha');
-$page           = GETPOST('page');
-$id             = (int) ( (!empty($_GET['id'])) ? $_GET['id'] : GETPOST('id') ) ;
+$etat           = GETPOST('etat', 'aZ09');
+$request_method = isset($_SERVER['REQUEST_METHOD']) ? $_SERVER['REQUEST_METHOD'] : '';
+$action         = GETPOST('action', 'aZ09');
+$page           = GETPOST('page', 'int');
+$id             = GETPOST('id', 'int');
 
 
 
@@ -67,25 +72,23 @@ if(!empty($id)){
 // print_r($user->rights);die;
 
 $error  = false;
-if (!$user->rights->sghr->rec->read) {
-    accessforbidden();
-}
 
-if(in_array($action, ["add","edit"])) {
-    if (!$user->rights->sghr->rec->write) {
-      accessforbidden();
-    }
-}
-if($action == "delete") {
-    if (!$user->rights->sghr->rec->delete) {
-      accessforbidden();
-    }
-
+// Security hardening: every state-changing action needs its own right, the POST method and a valid CSRF token.
+$isWrite  = in_array($action, array('add', 'edit', 'create', 'update'), true) || in_array($etat, array('refuse', 'relance', 'cree_employe'), true);
+$isDelete = in_array($action, array('delete', 'confirm_delete'), true);
+if ($isDelete && !$user->admin && !$user->hasRight('sghr', 'rec', 'delete')) accessforbidden();
+if ($isWrite && !$user->admin && !$user->hasRight('sghr', 'rec', 'write')) accessforbidden();
+// add/edit/delete only display a form or ask a confirmation: the data is changed by their POST counterpart.
+$isWrite = $isWrite && !in_array($action, array('add', 'edit', 'delete'), true);
+if (($isWrite || $isDelete) && ($request_method !== 'POST' || !verifyToken(GETPOST('token', 'aZ09')))) {
+	setEventMessages($langs->trans('InvalidToken'), null, 'errors');
+	$action = '';
+	$etat = '';
 }
 
 
 if($etat == 'refuse'){
-    $resu = $candidature->update(GETPOST('id'),['refuse'=>1]);
+    $resu = $candidature->update((int) GETPOST('id', 'int'), ['refuse'=>1]);
     header('Location: ./card.php?id='.$id);
     exit();
    
@@ -98,42 +101,46 @@ if($etat == 'relance'){
    
 }
 if($etat == 'cree_employe'){
-    $data='';
-    $user_ = new User($db);
-    $candidature->fetch($id);
-    $poste->fetch($candidature->poste);
-    $user_->login=$candidature->nom.'_'.$candidature->prenom;
-    $user_->lastname=$candidature->nom;
-    $user_->firstname=$candidature->prenom;
-    $user_->email=$candidature->email;
-    $user_->job=$poste->label;
-    $user_->office_phone=$candidature->tel;
-    $user_->user_mobile=$candidature->mobile;
-    $user_->fk_user=$candidature->responsable;
+	// Create the Dolibarr user of a candidate whose recruitment reached the last stage
+	// (the core right to create users is required; User::hasRight() is the test valid on every supported version)
+	$isvalid = 0;
+	$msg = 'Les étapes de candidature incomplètes';
+	$type_msg = 'errors';
+	$candidature->fetch($id);
+	if ($candidature->rowid > 0 && $candidature->etape == 5) {
+		if ($user->admin || $user->hasRight('user', 'user', 'write')) {
+			if ($poste->fetch($candidature->poste) <= 0) {
+				$poste->label = '';
+			}
+			$newuser = new User($db);
+			$newuser->entity = $conf->entity;
+			$newuser->login = $candidature->nom.'_'.$candidature->prenom;
+			$newuser->lastname = $candidature->nom;
+			$newuser->firstname = $candidature->prenom;
+			$newuser->email = $candidature->email;
+			$newuser->job = $poste->label;
+			$newuser->office_phone = $candidature->tel;
+			$newuser->user_mobile = $candidature->mobile;
+			$newuser->fk_user = $candidature->responsable;
+			$employe = $newuser->create($user);
+			if ($employe > 0) {
+				$data = array('employe' => $employe);
+				$isvalid = $candidature->update($id, $data);
+				$msg = 'L\'employé a été créé avec succès';
+				$type_msg = 'warnings';
+			} else {
+				$msg = 'Erreur';
+				$type_msg = 'errors';
+			}
+		} else {
+			$msg = $langs->trans('ErrorForbidden');
+			$type_msg = 'errors';
+		}
+	}
+	setEventMessages($msg, null, $type_msg);
 
-    if($candidature->etape == 5 && !empty($user->rights->user->user->creer) ){
-        $employe= $user_->create($user);
-        if(!empty($employe) && $employe > 0){
-            $data=['employe'=>$employe];
-            $isvalid = $candidature->update($id,$data);
-            $msg = 'L\'employé a été créé avec succès';
-            $type_msg = 'warnings';
-            $data = 'ok';
-        }
-        else{
-            $msg='Erreur';
-            $type_msg='errors';
-            $data='Erreur';
-        }
-    }
-    if($isvalid <= 0){
-        $type_msg='errors';
-        $msg='Les étapes de candidature incomplètes';
-    }
-    setEventMessages($msg, null, $type_msg);
-    
-    header('Location: ./card.php?id='.$id);
-    exit();
+	header('Location: ./card.php?id='.(int) $id);
+	exit();
 
 }
 // ------------------------------------------------------------------------- Actions "Create/Update/Delete"
@@ -146,28 +153,27 @@ if ($action == 'update' && $request_method === 'POST') {
 }
 
 // If delete of request
-if ($action == 'confirm_delete' && GETPOST('confirm') == 'yes' ) {
-    require_once 'z-actions/show.php';
+if (strpos($action, 'confirm_') === 0 && GETPOST('confirm', 'aZ09') !== 'yes') {
+	// The confirmation was answered "no": nothing is done and the card is shown again (never re-print the form)
+	$action = '';
 }
 
-if ($action == 'confirm_deconstruction' && GETPOST('confirm') == 'yes' ) {
-    require_once 'z-actions/edit.php';
+if ($action == 'confirm_delete' && GETPOST('confirm', 'aZ09') == 'yes' ) {
+	require_once 'z-actions/show.php';
 }
 
-if ($action == 'confirm_rebut' && GETPOST('confirm') == 'yes' ) {
-    require_once 'z-actions/edit.php';
-}
+// confirm_deconstruction / confirm_rebut were never wired to a handler: those branches were dead code and are removed
 
-$action_export=GETPOST('action_export');
-$id_cv=GETPOST('id_cv');
+$action_export  = GETPOST('action_export', 'aZ09');
+$id_cv          = GETPOST('id_cv', 'int');
 
 
 $morejs  = array();
 llxHeader(array(), $modname,'','','','',$morejs,0,0);
-print_fiche_titre($modname);
+print load_fiche_titre($modname);
 
 $head = menu_candidature($id);
-dol_fiche_head(
+print dol_get_fiche_head(
     $head,
     'general',
     '', 
@@ -213,7 +219,7 @@ dol_fiche_head(
         $('#cree_employe').click(function(){
             $id=$('#cree_employe').data('id');
             $.ajax({
-                data:{'id_':$id,},
+                data:{token:'<?php echo currentToken(); ?>','id_':$id,},
                 url:"<?php echo dol_buildpath('/sghr/recruitment/candidates/info_contact.php?action_=cree_employe',2) ?>",
                 type:'POST',
                 success:function($data){
@@ -229,7 +235,7 @@ dol_fiche_head(
         $('#refuse').click(function(){
             $id=$('#refuse').data('id');
             $.ajax({
-                data:{'id_':$id,},
+                data:{token:'<?php echo currentToken(); ?>','id_':$id,},
                 url:"<?php echo dol_buildpath('/sghr/recruitment/candidates/info_contact.php?action_=refuse',2) ?>",
                 type:'POST',
                 success:function($data){
@@ -245,7 +251,7 @@ dol_fiche_head(
         $('#relance').click(function(){
             $id=$('#relance').data('id');
             $.ajax({
-                data:{'id_':$id,},
+                data:{token:'<?php echo currentToken(); ?>','id_':$id,},
                 url:"<?php echo dol_buildpath('/sghr/recruitment/candidates/info_contact.php?action_=relance',2) ?>",
                 type:'POST',
                 success:function($data){
@@ -263,7 +269,7 @@ dol_fiche_head(
         $id = $(that).val();
         console.log($id);
         $.ajax({
-            data:{'id':$id,},
+            data:{token:'<?php echo currentToken(); ?>','id':$id,},
             url:"<?php echo dol_buildpath('/sghr/recruitment/candidates/info_contact.php?action_=get_contact',2) ?>",
             type:'POST',
             dataType: 'json',

@@ -10,11 +10,16 @@ if (!$res && file_exists("../../../main.inc.php"))  { $res = @include '../../../
 if (!$res && file_exists("../../../../main.inc.php")){ $res = @include '../../../../main.inc.php'; }
 if (!$res) die('Cannot load main.inc.php');
 
+// Entry gate (first statement after the loader): administrators only (internal users), module enabled
+if (!isModEnabled('sghr') || empty($user->id) || $user->socid > 0 || empty($user->admin)) {
+	accessforbidden();
+}
+
 require_once DOL_DOCUMENT_ROOT.'/core/lib/admin.lib.php';
 $libPath = dol_buildpath('/sghr/lib/sghr.lib.php', 0);
 if (file_exists($libPath)) require_once $libPath;
 
-if (!$user->admin) accessforbidden();
+// Entry gate: top of this file.
 
 // Accounting: use chart of accounts for GL fields when module is enabled
 $useAccountingSelect = isModEnabled('accounting');
@@ -28,6 +33,12 @@ $glAccountConsts = array('SGHR_GL_SALARY', 'SGHR_GL_CPF_PAYABLE', 'SGHR_GL_SDL_P
 $langs->loadLangs(array('sghr@sghr', 'admin'));
 
 $action = GETPOST('action', 'alpha');
+
+// Write actions require a POST request with a valid CSRF token (a plain GET link must never trigger them)
+if (in_array($action, array('save'), true) && ($_SERVER['REQUEST_METHOD'] !== 'POST' || !verifyToken(GETPOST('token', 'aZ09')))) {
+	setEventMessages($langs->trans('InvalidToken'), null, 'errors');
+	$action = '';
+}
 
 // ── SAVE SETTINGS ─────────────────────────────────────────────────────────────
 if ($action === 'save') {
@@ -47,111 +58,28 @@ if ($action === 'save') {
 		'SGHR_EMAIL_SUBJECT',
 		'SGHR_EMAIL_BODY',
 	);
+	// Settings with a fixed list of values (the form only offers these) and settings that must stay numeric
+	$allowedValues = array(
+		'SGHR_FWL_SECTOR' => array('', 'services', 'construction', 'marine', 'process'),
+		'SGHR_NAME_DISPLAY_ORDER' => array('lastname_firstname', 'firstname_lastname'),
+	);
+	$numericConsts = array('SGHR_WORKING_HOURS_PER_DAY', 'SGHR_DEFAULT_PAYMENT_DAY');
+	$inputError = 0;
+	$values = array();
 	foreach ($consts as $c) {
 		$val = GETPOST($c, 'alphanohtml');
-		dolibarr_set_const($db, $c, $val, 'chaine', 0, '', $conf->entity);
+		if (in_array($c, $numericConsts, true) && $val !== '' && !is_numeric($val)) $inputError++;
+		if (isset($allowedValues[$c]) && !in_array($val, $allowedValues[$c], true)) $inputError++;
+		$values[$c] = $val;
 	}
-	setEventMessages($langs->trans('SetupSaved'), null, 'mesgs');
-	header('Location: setup.php'); exit;
-}
-
-// ── INSTALL DATABASE TABLES ──────────────────────────────────────────────────
-if ($action === 'install_sql') {
-	dol_syslog('sgpayroll setup: starting install_sql action', LOG_INFO);
-	require_once DOL_DOCUMENT_ROOT.'/core/lib/admin.lib.php';
-	
-	// Candidates for SQL directory
-	$candidates = array(
-		dol_buildpath('/sghr/sql/', 0),
-		dol_buildpath('/sghr/sql/', 0),
-		realpath(dirname(__DIR__) . '/sql') . DIRECTORY_SEPARATOR
-	);
-	
-	$sqlFiles = array();
-	$sqlDirUsed = '';
-	foreach ($candidates as $dir) {
-		if (empty($dir)) continue;
-		$dir = rtrim($dir, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
-		if (is_dir($dir)) {
-			$files = glob($dir . 'llx_sgpayroll_*.sql');
-			if (!empty($files)) {
-				$sqlFiles = $files;
-				$sqlDirUsed = $dir;
-				break;
-			}
-		}
-	}
-	
-	if (empty($sqlFiles)) {
-		setEventMessages("Could not find SQL scripts. Checked paths: " . implode(', ', array_filter($candidates)), null, 'errors');
-		header('Location: setup.php'); exit;
-	}
-
-	// Sort files to ensure base tables are created before upgrades
-	// llx_sgpayroll_employee.sql, llx_sgpayroll_payroll.sql should be first
-	sort($sqlFiles);
-
-	$okCount = 0;
-	$errCount = 0;
-	$messages = array();
-
-	// Use output buffering to capture and suppress any direct output from run_sql
-	ob_start();
-
-	foreach ($sqlFiles as $f) {
-		$basename = basename($f);
-		// run_sql($file, $echo_sql=0, $entity=0, $fullcheck=0, $stop_on_error=0, $dbms='default', $max_length=32768, $nouse_foreign_key_check=0)
-		$res = run_sql($f, 0, $conf->entity, 1, 0, 'default', 32768, 0);
-		
-		if ($res > 0) {
-			$okCount++;
-			$messages[] = "Processed: $basename (OK)";
-		} else {
-			$lasterror = $db->lasterror();
-			// Suppress common errors like "column already exists" or "index already exists"
-			if (strpos($lasterror, 'Duplicate column name') !== false || 
-				strpos($lasterror, 'Duplicate key name') !== false ||
-				strpos($lasterror, 'Duplicate entry') !== false) {
-				$okCount++;
-				$messages[] = "Processed: $basename (Ignored: field/index already exists)";
-			} else {
-				$errCount++;
-				$messages[] = "Error processing: $basename - " . $lasterror;
-			}
-		}
-	}
-	
-	$capturedOutput = ob_get_clean();
-	if (!empty($capturedOutput)) {
-		dol_syslog('sgpayroll setup: captured unexpected output during run_sql', LOG_DEBUG);
-	}
-
-	// Final verification of critical tables
-	$criticalTables = array('sghr_employee', 'sgpayroll_employee_jobpos', 'sgpayroll_payroll', 'sgpayroll_payroll_line');
-	$missing = array();
-	foreach ($criticalTables as $t) {
-		$checkSql = "SHOW TABLES LIKE '".$db->escape(MAIN_DB_PREFIX.$t)."'";
-		$resCheck = $db->query($checkSql);
-		if (!$resCheck || $db->num_rows($resCheck) == 0) {
-			$missing[] = MAIN_DB_PREFIX.$t;
-		}
-	}
-
-	if (!empty($missing)) {
-		setEventMessages("Critical tables missing after installation: " . implode(', ', $missing), null, 'errors');
-		$details = "<details><summary>Click for technical logs</summary>" . implode('<br>', $messages) . "</details>";
-		setEventMessages($details, null, 'warnings');
-		foreach ($messages as $msg) dol_syslog("sgpayroll setup: " . $msg, LOG_ERR);
-	} elseif ($errCount > 0) {
-		setEventMessages("Installation completed with $errCount error(s).", null, 'warnings');
-		$details = "<details><summary>Click for error details</summary>" . implode('<br>', $messages) . "</details>";
-		setEventMessages($details, null, 'warnings');
+	if ($inputError) {
+		setEventMessages($langs->trans('ErrorBadParameters'), null, 'errors');
 	} else {
-		setEventMessages($langs->trans('TablesInstalled') . " ($okCount files processed).", null, 'mesgs');
-		$details = "<details><summary>Click for processing logs</summary>" . implode('<br>', $messages) . "</details>";
-		setEventMessages($details, null, 'mesgs');
+		foreach ($values as $c => $val) {
+			dolibarr_set_const($db, $c, $val, 'chaine', 0, '', $conf->entity);
+		}
+		setEventMessages($langs->trans('SetupSaved'), null, 'mesgs');
 	}
-	
 	header('Location: setup.php'); exit;
 }
 
@@ -162,7 +90,7 @@ print load_fiche_titre($langs->trans('SGPayrollSetup'), $linkback, 'sghr@sghr');
 
 // Tabs (use full admin head so Cost Centres + Schedule Presets are visible)
 $head = sghrAdminPrepareHead();
-dol_fiche_head($head, 'setup', $langs->trans('SGPayrollSetup'), -1, 'sghr@sghr');
+print dol_get_fiche_head($head, 'setup', $langs->trans('SGPayrollSetup'), -1, 'sghr@sghr');
 
 // ── REQUIRED STEPS AFTER ACTIVATION (do these first when installing the module) ──
 $activationTitle = $langs->trans('ActivationStepsTitle');
@@ -230,7 +158,7 @@ $settings = array(
 	'SGHR_GLOBAL_WEEKLY_SCHEDULE'=> array($langs->trans('GlobalWeeklySchedule').' <i class="fas fa-info-circle opacitymedium" title="'.dol_escape_htmltag($langs->trans('GlobalWeeklyScheduleHelp')).'"></i>', 'text'),
 	'SGHR_WORKING_HOURS_PER_DAY' => array($langs->trans('WorkingHoursPerDay'),  'int'),
 	'SGHR_FWL_SECTOR'            => array($langs->trans('FwlSector'),           array(''=>'(Select sector)','services'=>'Services','construction'=>'Construction','marine'=>'Marine / Offshore','process'=>'Process')),
-	'SGHR_GL_SALARY'             => array($langs->trans('GlSalary').' <i class="fas fa-info-circle opacitymedium" title="'.$langs->trans('GlSalaryHelp').'"></i>', 'text'),
+	'SGHR_GL_SALARY'             => array($langs->trans('GlSalary').' <i class="fas fa-info-circle opacitymedium" title="'.dol_escape_htmltag($langs->trans('GlSalaryHelp')).'"></i>', 'text'),
 	'SGHR_GL_CPF_PAYABLE'        => array($langs->trans('GlCpfPayable'),        'text'),
 	'SGHR_GL_SDL_PAYABLE'        => array($langs->trans('GlSdlPayable'),        'text'),
 	'SGHR_GL_BANK'               => array($langs->trans('GlBank'),              'text'),
@@ -309,20 +237,8 @@ print '<p class="opacitymedium" style="max-width:1100px">'.$aboutDesc.'</p>';
 print '<p class="opacitymedium small" style="max-width:1100px"><strong>Note:</strong> '.$aboutNote.'</p>';
 print '</div>';
 
-// Debug section for user
-print '<details style="margin-top:20px; color:#666"><summary>Technical Debug Information (Click to expand if installation fails)</summary>';
-print '<ul>';
-print '<li>DOL_DOCUMENT_ROOT: '.DOL_DOCUMENT_ROOT.'</li>';
-print '<li>Current File Path: '.__FILE__.'</li>';
-print '<li>Detected SQL Dir (BuildPath): '.dol_buildpath('/sghr/sql/', 0).'</li>';
-print '<li>Detected SQL Dir (Local): '.realpath(dirname(dirname(__FILE__)).'/sql/').'/</li>';
-print '<li>Database Type: '.$db->type.'</li>';
-print '<li>Database Version: '.$db->getVersion().'</li>';
-print '<li>Entity ID: '.$conf->entity.'</li>';
-print '</ul></details>';
-
 print '<hr>';
 print '<div>'.sgpayroll_portal_links('setup').'</div>';
 
-dol_fiche_end();
+print dol_get_fiche_end();
 llxFooter(); $db->close();

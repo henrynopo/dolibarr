@@ -5,6 +5,12 @@ if (! $res && file_exists("../../../../main.inc.php")) $res=@include("../../../.
 if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../../../../main.inc.php"); // sghr deeper
 if (! $res && file_exists("../main.inc.php")) $res=@include("../main.inc.php");       // For root directory
 if (! $res && file_exists("../../main.inc.php")) $res=@include("../../main.inc.php"); // For "custom" 
+if (! $res) { die('Include of main fails'); }
+dol_include_once('/sghr/lib/sghr.lib.php');
+if (!isModEnabled('sghr') || empty($user->id) || $user->socid > 0 || (!$user->admin && !sghr_user_has_right($user, 'rec->read'))) accessforbidden();
+
+// Sort field allow-list (real columns of the JobPosition table)
+$jobposition_sortfields = array('rowid', 'label', 'status', 'lieu', 'email', 'date', 'Department', 'nb_nouveauemploye', 'responsable_RH', 'responsable_recrutement');
 
 dol_include_once('/core/class/html.form.class.php');
 
@@ -28,15 +34,15 @@ $Candidate = new Candidate($db);
 
 
 $var 				= true;
-$sortfield 			= ($_GET['sortfield']) ? $_GET['sortfield'] : "rowid";
-$sortorder 			= ($_GET['sortorder']) ? $_GET['sortorder'] : "DESC";
-$id 				= (int) $_GET['id'];
-$action   			= $_GET['action'];
+$sortfield 			= in_array(GETPOST('sortfield', 'aZ09'), $jobposition_sortfields, true) ? GETPOST('sortfield', 'aZ09') : "rowid";
+$sortorder 			= preg_match('/^(asc|desc)$/i', GETPOST('sortorder', 'aZ09')) ? strtoupper(GETPOST('sortorder', 'aZ09')) : "DESC";
+$id 				= GETPOST('id', 'int');
+$action   			= GETPOST('action', 'aZ09');
 
 $morejs  = array();
 llxHeader(array(), $modname,'','','','',$morejs,0,0);
 
-print_fiche_titre($modname);
+print load_fiche_titre($modname);
 // $head = recrutementAdminPrepareHead($id);
 
 // dol_fiche_head(
@@ -70,6 +76,16 @@ $JobPosition->fetchAll($sortorder, $sortfield, $limit, $offset);
 
 $nb=count($JobPosition->rows);
 
+// Candidate count per listed job, loaded in one query (no query inside the loop)
+$candidateCounts = array();
+$boardJobIds = array();
+for ($i = 0; $i < $nb; $i++) $boardJobIds[(int) $JobPosition->rows[$i]->rowid] = (int) $JobPosition->rows[$i]->rowid;
+if (count($boardJobIds)) {
+	$resqlCandidateCounts = $db->query("SELECT poste, COUNT(*) AS nb FROM ".MAIN_DB_PREFIX."Candidate WHERE entity = ".(int) $conf->entity." AND refuse = 0 AND poste IN (".implode(',', $boardJobIds).") GROUP BY poste");
+	while ($resqlCandidateCounts && $objCandidateCount = $db->fetch_object($resqlCandidateCounts)) $candidateCounts[(int) $objCandidateCount->poste] = (int) $objCandidateCount->nb;
+	if ($resqlCandidateCounts) $db->free($resqlCandidateCounts);
+}
+
 print ' <div class="board" style="width:100% !important">';
 for ($i=0; $i < $nb; $i++) { 
 	$item=$JobPosition->rows[$i];
@@ -81,21 +97,21 @@ for ($i=0; $i < $nb; $i++) {
 
 		       		print ' <div class="board-item-content" style="margin:0 20px 20px">';
 		       			print '<div class="item-content">';
-			       			print '<div > <span>'.$item->label.'</span> <a href="./card.php?id='.$item->id.'&action=edit"><img align="right" src="'.DOL_MAIN_URL_ROOT.'/theme/md/img/edit.png"></a> <br><br></div>';
+			       			print '<div > <span>'.dol_escape_htmltag($item->label).'</span> <a href="./card.php?id='.(int) $item->id.'&action=edit"><img align="right" src="'.DOL_MAIN_URL_ROOT.'/theme/md/img/edit.png"></a> <br><br></div>';
 			       			
 			       			if($item->status == "Recrutement en cours"){
-			       				print '<div > <a href="'.dol_buildpath('/sghr/recruitment/candidates/candidature.php?id_poste='.$item->id,2).'" class="button" ><b>'.$langs->trans("Candidate").'</b></a> </div>';
+			       				print '<div > <a href="'.dol_buildpath('/sghr/recruitment/candidates/candidature.php?id_poste='.(int) $item->id,2).'" class="button" ><b>'.$langs->trans("Candidate").'</b></a> </div>';
 			       			}
 			       			if($item->status == "Recrutement arrêté"){
-			       				print '<a class="button" style="background-color:green !important;color:white !important;  " data-id="'.$item->rowid.'" id="lancer" >'.$langs->trans('lancer').'</a>';
+			       				print '<a class="button js-lancer" style="background-color:green !important;color:white !important;  " data-id="'.(int) $item->rowid.'" >'.$langs->trans('lancer').'</a>';
 			       			}
 		       			print '</div>';
 
 		       			print '<div class="bottom">';
-		       				print '<div style="float:left"> <a href="./cv/index.php?poste='.$item->id.'"> <img src="'.DOL_MAIN_URL_ROOT.'/theme/eldy/img/object_dir.png"></a></div>';
+		       				print '<div style="float:left"> <a href="./cv/index.php?poste='.(int) $item->id.'"> <img src="'.DOL_MAIN_URL_ROOT.'/theme/eldy/img/object_dir.png"></a></div>';
 
-		       				$Candidate->fetchAll('','',0,0,' AND poste ='.$item->rowid.' AND refuse = 0');
-							$nb_candidature=count($Candidate->rows);
+		       				// count per job taken from $candidateCounts, loaded in one query before the loop (no query inside the loop)
+							$nb_candidature = isset($candidateCounts[(int) $item->rowid]) ? $candidateCounts[(int) $item->rowid] : 0;
 		       				print '<div style="text-align:right;"><span style="font-size:14px;">'.$nb_candidature.' '.$langs->trans("employe_recrute").'</span></div>';
 		       			print '</div>';
 		       		print '</div>';
@@ -195,15 +211,17 @@ print '</div>';
 
 <script>
 	$(function(){
-		$('#lancer').click(function(){
-            $id=$('#lancer').data('id');
+		// One link per stopped job: the job id comes from the link that was clicked (a repeated id would only bind the first link)
+		$('.js-lancer').click(function(){
+            var $id=$(this).data('id');
+            var $link=$(this);
             $.ajax({
-                data:{'poste':$id,},
+                data:{token:'<?php echo currentToken(); ?>','poste':$id,},
                 url:"<?php echo dol_buildpath('/sghr/recruitment/candidates/info_contact.php?action_=lancer',2) ?>",
                 type:'POST',
                 success:function($data){
                     if($data == 'Ok'){
-                        $('#lancer').css('display','none');
+                        $link.css('display','none');
                         $('#arret').css('display','block');
                     }
                         location.reload();
@@ -212,7 +230,7 @@ print '</div>';
         });
         $('.icon_list').click(function(){
         	$type=$(this).data('type');
-        	console.log($ty)
+        	console.log($type)
         });
 	});
 </script>

@@ -25,9 +25,13 @@ dol_include_once('sghr/lib/sghr.lib.php');
 
 // ── Security ──────────────────────────────────────────────────────────────────
 if (!isModEnabled('sghr')) accessforbidden();
-if (!$user->admin && !$user->hasRight('sghr', 'payroll', 'approve')) accessforbidden();
+// Internal users only: a company-wide statutory review never goes to an external third-party contact.
+if (empty($user->id) || $user->socid > 0) accessforbidden();
+// Company-wide review page: company-wide payroll view (read or approve) or the dedicated CPF export right.
+if (!$user->admin && !$user->hasRight('sghr', 'payroll', 'read') && !$user->hasRight('sghr', 'payroll', 'approve') && !$user->hasRight('sghr', 'export', 'cpf')) accessforbidden();
 
-$langs->loadLangs(array('sghr@sghr', 'hrm'));
+// 'errors' carries the core error keys used below (ErrorBadParameters, Error)
+$langs->loadLangs(array('sghr@sghr', 'hrm', 'errors'));
 
 // ── Parameters ────────────────────────────────────────────────────────────────
 $action     = GETPOST('action', 'aZ09');
@@ -50,8 +54,44 @@ if (GETPOST('button_removefilter_x', 'alpha')) {
 	$searchYear  = (int) dol_print_date(dol_now(), '%Y');
 	$searchMonth = (int) dol_print_date(dol_now(), '%m');
 }
+// A tampered period (also after Prev / Next navigation) must never yield an empty or wrong file
+if ($searchMonth < 1 || $searchMonth > 12 || $searchYear < 1900 || $searchYear > 2100) {
+	setEventMessages($langs->trans('ErrorBadParameters'), null, 'errors');
+	header('Location: cpf_review.php'); exit;
+}
+
+// The CPFEzPay file is a statutory submission: payroll approvers or the CPF export right only.
+// A read-only viewer gets the review page but never the file.
+$canExportCpf = $user->admin || $user->hasRight('sghr', 'payroll', 'approve') || $user->hasRight('sghr', 'export', 'cpf');
+if ($action === 'export_cpfezpay') {
+	if (!$canExportCpf) accessforbidden();
+	// CSRF: the export must carry the session token (form prints newToken())
+	if (!verifyToken(GETPOST('token', 'aZ09'))) {
+		setEventMessages($langs->trans('InvalidToken'), null, 'errors');
+		$action = '';
+	}
+}
 
 // ── CPFEzPay Export Action ────────────────────────────────────────────────────
+/**
+ * Clip a free-text / user-controlled field of the tab-delimited CPFEzPay file to its declared
+ * width, after neutralising spreadsheet formulas and CR/LF/TAB payloads (a raw newline would
+ * forge a record line; see export/cpf_export.php). Legit values are returned unchanged.
+ */
+function sghr_cpfezpay_field($value, $width)
+{
+	$v = preg_replace('/[\r\n\t]+/', ' ', trim((string)$value));
+	$v = trim(preg_replace('/[\x00-\x1F\x7F]+/', '', $v));
+	$v = sgpayroll_csv_safe($v);
+	// The tab-delimited file has no quoting: a leading double quote would act as a text qualifier
+	// in spreadsheet importers and expose a formula hidden behind it
+	if (substr($v, 0, 1) === '"') {
+		$v = "'".$v;
+	}
+	// dol_substr() in byte mode never splits a multibyte character at the cut
+	return str_pad(dol_substr($v, 0, $width, 'UTF-8', 1), $width);
+}
+
 if ($action === 'export_cpfezpay') {
 	// Query approved payslips for the selected month/year
 	$sql  = "SELECT pl.fk_user, u.lastname, u.firstname, e.nric_fin, e.citizenship,";
@@ -60,16 +100,17 @@ if ($action === 'export_cpfezpay') {
 	$sql .= " pl.sdl_amount, pl.shg_cdac, pl.shg_ecf, pl.shg_mbmf, pl.shg_sinda";
 	$sql .= " FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line pl";
 	$sql .= " INNER JOIN ".MAIN_DB_PREFIX."sgpayroll_payroll p ON p.rowid = pl.fk_payroll";
-	$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = pl.fk_user";
+	$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = pl.fk_user AND u.entity IN (".getEntity('user').")";
 	$sql .= " LEFT JOIN ".MAIN_DB_PREFIX."sgpayroll_employee e ON e.fk_user = pl.fk_user AND e.entity = ".$entity;
 	$sql .= " WHERE pl.status = 'approved'";
 	$sql .= " AND p.pay_year = ".(int)$searchYear." AND p.pay_month = ".(int)$searchMonth;
-	$sql .= " AND pl.entity = ".$entity;
+	$sql .= " AND p.entity = ".$entity." AND pl.entity = ".$entity;
 	$sql .= " ORDER BY u.lastname, u.firstname";
 
 	$res = $db->query($sql);
 	if (!$res) {
-		setEventMessages($db->lasterror(), null, 'errors');
+		dol_syslog('cpf_review: CPFEzPay export query failed: '.$db->lasterror(), LOG_ERR);
+		setEventMessages($langs->trans('Error'), null, 'errors');
 	} else {
 		// ── Build CPFEzPay flat-text file ──────────────────────────────────
 		// Format: based on CPF Board CPFEzPay v2 spec (tab-delimited)
@@ -78,8 +119,9 @@ if ($action === 'export_cpfezpay') {
 		$totalEmpCPF = 0; $totalErCPF = 0; $totalSDL = 0; $totalSHG = 0;
 
 		while ($obj = $db->fetch_object($res)) {
-			$nric    = str_pad(strtoupper($obj->nric_fin ?? ''), 9);
-			$name    = str_pad(sgpayroll_csv_safe(dol_string_unaccent(sgpayroll_format_employee_name($obj->firstname, $obj->lastname))), 66);
+			// NRIC 9 chars, name 66 chars: neutralised and clipped, see sghr_cpfezpay_field()
+			$nric    = sghr_cpfezpay_field(strtoupper($obj->nric_fin ?? ''), 9);
+			$name    = sghr_cpfezpay_field(dol_string_unaccent(sgpayroll_format_employee_name($obj->firstname, $obj->lastname)), 66);
 			$ow      = number_format((float)$obj->ordinary_wages,    2, '.', '');
 			$aw      = number_format((float)$obj->additional_wages,  2, '.', '');
 			$empCpf  = number_format((float)$obj->employee_cpf,      2, '.', '');
@@ -107,15 +149,22 @@ if ($action === 'export_cpfezpay') {
 		// Official: SDL organisation total rounded down to nearest dollar
 		$totalSDLRounded = SghrCalc::getOrganisationSDLTotalRounded($totalSDL);
 
+		if ($recCount === 0) {
+			// Nothing approved: an empty statutory file must never look like a valid one
+			setEventMessages($langs->trans('NoCPFApprovedPayslips'), null, 'errors');
+			header('Location: cpf_review.php?search_year='.$searchYear.'&search_month='.$searchMonth); exit;
+		}
+
 		// Header + trailer
 		$header  = "CPFEZPAY\t".sprintf('%04d%02d', $searchYear, $searchMonth)."\t".$recCount;
 		$trailer = "TOTAL\t\t\t\t".number_format($totalEmpCPF,2,'.','')."\t".number_format($totalErCPF,2,'.','')."\t".number_format($totalSDLRounded,2,'.','')."\t\t\t\t\t".number_format($totalSHG,2,'.','');
 
 		$content = $header."\n".implode("\n", $lines)."\n".$trailer."\n";
-		$filename = 'CPFEzPay_'.sprintf('%04d%02d', $searchYear, $searchMonth).'.txt';
+		$filename = dol_sanitizeFileName('CPFEzPay_'.sprintf('%04d%02d', $searchYear, $searchMonth).'.txt');
 
 		header('Content-Type: text/plain; charset=utf-8');
 		header('Content-Disposition: attachment; filename="'.$filename.'"');
+		header('X-Content-Type-Options: nosniff');
 		header('Content-Length: '.strlen($content));
 		echo $content;
 		exit;
@@ -133,10 +182,10 @@ $sql .= " pl.shg_cdac, pl.shg_ecf, pl.shg_mbmf, pl.shg_sinda,";
 $sql .= " pl.status, p.pay_year, p.pay_month";
 $sql .= " FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line pl";
 $sql .= " INNER JOIN ".MAIN_DB_PREFIX."sgpayroll_payroll p ON p.rowid = pl.fk_payroll";
-$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = pl.fk_user";
+$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = pl.fk_user AND u.entity IN (".getEntity('user').")";
 $sql .= " LEFT JOIN ".MAIN_DB_PREFIX."sgpayroll_employee e ON e.fk_user = pl.fk_user AND e.entity = ".$entity;
 $sql .= " WHERE p.pay_year = ".(int)$searchYear." AND p.pay_month = ".(int)$searchMonth;
-$sql .= " AND pl.entity = ".$entity;
+$sql .= " AND p.entity = ".$entity." AND pl.entity = ".$entity;
 $sql .= " ORDER BY u.lastname, u.firstname";
 
 $resql = $db->query($sql);
@@ -258,12 +307,17 @@ print '</div>'; // fichecenter
 // ── Export Button ─────────────────────────────────────────────────────────────
 print '<br>';
 if ($totals['approved_count'] > 0) {
-	print '<form method="GET" action="cpf_review.php">';
-	print '<input type="hidden" name="action" value="export_cpfezpay">';
-	print '<input type="hidden" name="search_year" value="'.$searchYear.'">';
-	print '<input type="hidden" name="search_month" value="'.$searchMonth.'">';
-	print '<button type="submit" class="butAction"><i class="fas fa-download"></i> '.$langs->trans('ExportCPFEzPay').' ('.$totals['approved_count'].' '.$langs->trans('Employees').')</button>';
-	print '</form>';
+	if ($canExportCpf) {
+		print '<form method="GET" action="cpf_review.php">';
+		print '<input type="hidden" name="action" value="export_cpfezpay">';
+		print '<input type="hidden" name="token" value="'.newToken().'">';
+		print '<input type="hidden" name="search_year" value="'.$searchYear.'">';
+		print '<input type="hidden" name="search_month" value="'.$searchMonth.'">';
+		print '<button type="submit" class="butAction"><i class="fas fa-download"></i> '.$langs->trans('ExportCPFEzPay').' ('.$totals['approved_count'].' '.$langs->trans('Employees').')</button>';
+		print '</form>';
+	} else {
+		print '<div class="info">'.$langs->trans('NotEnoughPermissions').'</div>';
+	}
 } else {
 	print '<div class="info">'.$langs->trans('NoCPFApprovedPayslips').'</div>';
 }
@@ -307,7 +361,7 @@ foreach ($rows as $r) {
 	print '<td class="right">'.price($r->shg_ecf).'</td>';
 	print '<td class="right">'.price($r->shg_mbmf).'</td>';
 	print '<td class="right">'.price($r->shg_sinda).'</td>';
-	print '<td class="center"><span class="badge '.$statusClass.'">'.$statusLabel.'</span></td>';
+	print '<td class="center"><span class="badge '.$statusClass.'">'.dol_escape_htmltag($statusLabel).'</span></td>';
 	print '</tr>';
 }
 

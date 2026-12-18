@@ -23,6 +23,7 @@
  *              Put some comments here
  */
 // Dolibarr environment
+$res = false;
 if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main.inc.php"); // sghr subdir depth
 if (! $res && file_exists("../../../../main.inc.php")) $res=@include("../../../../main.inc.php"); // sghr sub-subdir depth
 if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../../../../main.inc.php"); // sghr deeper
@@ -31,14 +32,20 @@ if (! $res) {
     $res = @include("../../../main.inc.php"); // From "custom" directory
 }
 
+// Entry gate: module enabled, internal user only (administrator check below)
+if (!isModEnabled('sghr')) accessforbidden();
+if (empty($user->id) || $user->socid > 0) accessforbidden();
+
 // Libraries
 require_once DOL_DOCUMENT_ROOT . "/core/lib/admin.lib.php";
 require_once '../lib/cv.lib.php';
+dol_include_once('/sghr/lib/sghr.lib.php');
 dol_include_once('/sghr/cv/class/Cv.class.php');
 
 $cvProfile  = new Cv($db);
 // Translations
 $langs->load("cv@sghr");
+$langs->load("sghr@sghr"); // InvalidToken
 $langs->load("propal");
 $langs->load("admin");
 
@@ -48,14 +55,20 @@ if (! $user->admin) {
 }
 
 // Parameters
-$action = GETPOST('action', 'alpha');
+$action = GETPOST('action', 'aZ09');
+
+// Every write action needs a valid CSRF token
+if ($action == 'ecv_GenerateCVFor' && ($_SERVER['REQUEST_METHOD'] !== 'POST' || !verifyToken(GETPOST('token', 'aZ09')))) {
+    setEventMessages($langs->trans('InvalidToken'), null, 'errors');
+    $action = '';
+}
 
 
 if ($action == 'ecv_GenerateCVFor') {
     $error = 0;
 
     $name = 'ECV_GENERATE_CV_FOR_ADHERENTS';
-    if (isset($_POST[$name])){
+    if (GETPOST($name, 'aZ09') === 'ADHERENTS'){	// the checkbox is only sent when ticked
         $res = dolibarr_set_const($db, $name, 1, 'chaine', 0, '', 0);
     }else{
         $res = dolibarr_set_const($db, $name, 0, 'chaine', 0, '', 0);
@@ -85,7 +98,7 @@ llxHeader('', $langs->trans($page_name));
 // Subheader
 $linkback = '<a href="' . DOL_URL_ROOT . '/admin/modules.php">'
     . $langs->trans("BackToModuleList") . '</a>';
-print_fiche_titre($langs->trans($page_name), $linkback);
+print load_fiche_titre($langs->trans($page_name), $linkback);
 
 // Configuration header
 // $head = ecvAdminPrepareHead();
@@ -105,7 +118,7 @@ $var=false;
 $MenuMembers=$conf->global->ECV_GENERATE_CV_FOR_ADHERENTS;
 
 // print_r($status);
-print '<form id="col4-form" method="post" action="cv_setup.php">';
+print '<form id="col4-form" method="post" action="cv_setup.php"><input type="hidden" name="token" value="'.newToken().'">';
 print '<input type="hidden" name="action" value="ecv_GenerateCVFor">';
 print '<table class="noborder" width="100%">';
 

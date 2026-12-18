@@ -1,28 +1,35 @@
 <?php
+// Fragment of a card page (included after its gate): never a direct entry point
+if (!isset($GLOBALS['db']) || !is_object($GLOBALS['db'])) die('Forbidden');
 
 if ($action == 'update' && $request_method === 'POST') {
 
-    $page  = GETPOST('page');
+    $page = (int) GETPOST('page', 'int');
 
     // $d1 = GETPOST('debut');
     // $f1 = GETPOST('fin');
    
    
-    $fk_user    = GETPOST('fk_user');
-    $date       = GETPOST('datehire');
-    $poste      = addslashes(GETPOST('poste'));
-    $objectifs  = addslashes(GETPOST('objectifs'));
+    $fk_user = (int) GETPOST('fk_user', 'int');
+    $date = cvDateDmyToSql(GETPOST('datehire', 'alphanohtml'));
+    $poste = GETPOST('poste', 'alphanohtml');	// no addslashes(): Cv::update() escapes the values for the database
+    $objectifs = GETPOST('objectifs', 'alphanohtml');
     $ref = $id;
     if(!empty(GETPOST('ref'))){
-        $ref = GETPOST('ref');
+        $ref = GETPOST('ref', 'alphanohtml');
     }
-    $cv     = GETPOST('cv');
+    $cv = cvAllowedTemplate(GETPOST('cv', 'aZ09'));	// stored template name, later used to build an include path (cv_1|cv_2|cv_3)
     // $extrafields = new ExtraFields($db);
 
     //date
-    $date_ = explode('/', $date);
-    $date = $date_[2]."-".$date_[1]."-".$date_[0];
-    $entity  = (GETPOSTISSET('entity') ? GETPOST('entity', 'int') : $conf->entity);
+    // The date must be a valid dd/mm/YYYY value and the template one of cv_1|cv_2|cv_3, otherwise nothing is saved.
+	if ($date === '' || $cv === false) {
+		setEventMessages($langs->trans('ErrorFieldFormat'), null, 'errors');
+		header('Location: ./card.php?id='.(int) $id.'&action=edit&page='.(int) $page);
+		exit;
+	}
+    // $date is already YYYY-MM-DD (cvDateDmyToSql()).
+    $entity = (int) $conf->entity;	// never taken from the request: the CV can not be moved to another entity from this form
     
         // 'fk_user'  =>  $fk_user,
     $data =  array( 
@@ -37,11 +44,11 @@ if ($action == 'update' && $request_method === 'POST') {
     $isvalid = $cvProfile->update($id, $data);
     
     if ($isvalid > 0) {
-        header('Location: ./card.php?id='.$id);
+        header('Location: ./card.php?id='.(int) $id);
         exit;
     } 
     else {
-        header('Location: ./card.php?id='. $id .'&update=0');
+        header('Location: ./card.php?id='. (int) $id .'&update=0');
         exit;
     }
 }
@@ -56,35 +63,38 @@ if($action == "edit"){
     // dol_file_head($head,'affichage',"",0,"logo@ecv");
 
 
-    print '<form method="post" action="'.$_SERVER["PHP_SELF"].'" enctype="multipart/form-data" class="competcecv card_ecv">';
+    print '<form method="post" action="'.dol_escape_htmltag($_SERVER["PHP_SELF"]).'" enctype="multipart/form-data" class="competcecv card_ecv"><input type="hidden" name="token" value="'.newToken().'">';
 
-    $cvProfile->fetchAll('','',0,0,' and rowid = '.$id);
+    $cvProfile->fetchAll('','',0,0,' and rowid = '.(int) $id);
+if (!is_object($cvProfile->rows[0])) {	// unknown id (or row of another entity): no form
+	print '<div class="error">'.$langs->trans('Error').'</div>';
+	return;
+}
     $item = $cvProfile->rows[0];
 
     print '<input type="hidden" name="action" value="update" />';
     print '<input type="hidden" name="id" value="'.$id.'" />';
-    print '<input type="hidden" name="page" value="'.$page.'" />';
-    print '<input type="hidden" name="entity" value="'.$item->entity.'" />';
+    print '<input type="hidden" name="page" value="'.(int) $page.'" />';
+    print '<input type="hidden" name="entity" value="'.(int) $item->entity.'" />';
 
-    $d=explode(' ', $item->datehire);
-    $date_d = explode('-', $d[0]);
-    $date = $date_d[2]."/".$date_d[1]."/".$date_d[0];
+    $date = cvFormatDmy($item->datehire);	// dd/mm/YYYY, empty when the stored value is malformed
+    // (replaces the former explode(' ', ...) / explode('-', ...) on the raw value)
 
     
     // $user_cv->fetch($item->fk_user);
     if($item->useroradherent == 'ADHERENT'){
-        $adherent_cv->fetch($item->fk_user);
-        $nameusr = $adherent_cv->getNomUrl(1);
+        $resfetch = ($adherent_cv->fetch((int) $item->fk_user) > 0);
+        $nameusr = $resfetch ? $adherent_cv->getNomUrl(1) : '';
     }else{
-        $user_cv->fetch($item->fk_user);
-        $nameusr = $user_cv->getNomUrl(1);
+        $resfetch = ($user_cv->fetch((int) $item->fk_user) > 0);
+        $nameusr = $resfetch ? $user_cv->getNomUrl(1) : '';
     }
 
     print '<table class="border nc_table_" width="100%">';
     print '<tbody>';
     print '<tr>';
         print '<td >'.$langs->trans('ecv_ref').'</td>';
-        print '<td ><input type="text" class="" id="ref" style=" padding:8px 0px 8px 8px;" name="ref" value="'.$item->ref.'"  autocomplete="off"/>';
+        print '<td ><input type="text" class="" id="ref" style=" padding:8px 0px 8px 8px;" name="ref" value="'.dol_escape_htmltag($item->ref).'"  autocomplete="off"/>';
         print '</td>';
     print '</tr>';
     
@@ -99,7 +109,7 @@ if($action == "edit"){
 
     print '<tr>';
         print '<td >'.$langs->trans('ecv_date').'</td>';
-        print '<td ><input type="text" class="datepickerecvmod" id="date" style="width:15%; padding:8px 0px 8px 8px;" name="datehire" value="'.$date.'" required="required" autocomplete="off"/>';
+        print '<td ><input type="text" class="datepickerecvmod" id="date" style="width:15%; padding:8px 0px 8px 8px;" name="datehire" value="'.dol_escape_htmltag($date).'" required="required" autocomplete="off"/>';
         print '</td>';
     print '</tr>';
 
@@ -120,8 +130,9 @@ if($action == "edit"){
                 $cvs.= '<li> <a href="'.$cv_2.'" class="lightbox_trigger"> <img   alt="Photo" src="'.$cv_2.'" ></a> <br> <div align="center" ><label class="modele_cv"><input type="radio" name="cv" id="cv_2" class="modele_cv" value="cv_2"><br><b align="center">'.$name_cv['cv_2'].'</b></label></div></li>';
 
                 $cvs.= '<li> <a href="'.$cv_3.'" class="lightbox_trigger"> <img   alt="Photo" src="'.$cv_3.'" ></a> <br> <div align="center" ><label class="modele_cv"><input type="radio" name="cv" id="cv_3" class="modele_cv" value="cv_3" ><br><b align="center">'.$name_cv['cv_3'].'</b></label></div></li>';
-            if($item->module){
-                $cvs = str_replace('value="'.$item->module.'"', 'value="'.$item->module.'" checked', $cvs);
+            $cvtemplate = (string) cvAllowedTemplate($item->module);	// '' when the stored template is unknown
+            if($cvtemplate !== ''){
+                $cvs = str_replace('value="'.$cvtemplate.'"', 'value="'.$cvtemplate.'" checked', $cvs);
             }
                 print $cvs;
         }
@@ -130,13 +141,13 @@ if($action == "edit"){
 
     print '<tr>';
         print '<td >'.$langs->trans('ecv_poste').'</td>';
-        print '<td ><input type="text" style="width:100%; padding:8px 0px 8px 8px;" class="" id="poste" name="poste" value="'.$item->poste.'"  autocomplete="off"/>';
+        print '<td ><input type="text" style="width:100%; padding:8px 0px 8px 8px;" class="" id="poste" name="poste" value="'.dol_escape_htmltag($item->poste).'"  autocomplete="off"/>';
     print '</td>';
     print '</tr>';
 
     print '<tr>';
         print '<td >'.$langs->trans('ecv_objectifs').'</td>';
-        print '<td ><textarea style="width:100%; padding:8px 0px 8px 8px;" class="" id="objectifs" name="objectifs" >'.$item->objectifs.'</textarea>';
+        print '<td ><textarea style="width:100%; padding:8px 0px 8px 8px;" class="" id="objectifs" name="objectifs" >'.dol_escape_htmltag($item->objectifs, 0, 1).'</textarea>';
     print '</td>';
     print '</tr>';
 
@@ -150,7 +161,7 @@ if($action == "edit"){
         print '<td colspan="2" >';
         print '<br>';
         print '<input type="submit" value="'.$langs->trans('Validate').'" name="bouton" class="butAction" />';
-        print '<a href="./card.php?id='.$id.'" class="butAction">'.$langs->trans('Cancel').'</a>';
+        print '<a href="./card.php?id='.(int) $id.'" class="butAction">'.$langs->trans('Cancel').'</a>';
         print '</td>';
     print '</tr>';
     print '</table>';

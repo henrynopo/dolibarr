@@ -21,32 +21,62 @@ dol_include_once('sghr/class/employee.class.php');
 
 // Security
 if (!isModEnabled("sghr")) accessforbidden();
-$fkUser  = GETPOST('fk_user', 'int'); // This is needed for the security check below
-$isSelf  = ($fkUser == $user->id);
-$canEdit = $user->admin || $user->hasRight('sghr', 'employee', 'write');
-$canView = $canEdit || $user->hasRight('sghr', 'employee', 'read_all') || $user->hasRight('sghr', 'employee', 'read') || $isSelf;
-if (!$canView) accessforbidden();
-// Specific security for AIS review
-$canManageAIS = $user->admin || $user->hasRight('sghr', 'ais', 'review');
-// If not manager, they can only see their own
-$ownOnlyAIS = !$canManageAIS;
+if (empty($user->id) || $user->socid > 0) accessforbidden(); // external users never reach the AIS review
 
-if ($ownOnlyAIS) {
-	// If employee, they can only see their own record. No right needed other than being an employee.
+// Payroll view scope ('all' | 'sub' | 'own' | '') - helpers live in sghr.lib.php.
+// Self-service is NEVER implicit: a logged-in user holding no sghr right gets 403,
+// even for their own AIS row. The 'mode' URL parameter is NEVER used for security decisions.
+// Besides the payroll scope, the company-wide AIS / IRAS export rights alone also open this page
+// (their holders act on every row); such users always qualify as company-wide below.
+$payrollScope = sghr_get_payroll_scope($db, $user, 'view');
+$isAdmin = !empty($user->admin);
+$hasAisRight = sghr_user_has_any_right($user, array('ais->review', 'ais->confirm', 'export->iras'));
+if ($payrollScope === '' && !$isAdmin && !$hasAisRight) accessforbidden();
+
+// Targeting another user (fk_user) requires the payroll view check on that user, except for company-wide users
+$fkUser = GETPOST('fk_user', 'int');
+if ($fkUser > 0 && $payrollScope !== 'all' && !$isAdmin && !$hasAisRight && !sghr_can_view_payroll_user($db, $user, (int) $fkUser)) {
+	accessforbidden();
 }
 
 $langs->loadLangs(array('sghr@sghr'));
 
 $action  = GETPOST('action', 'alpha');
-$ya      = GETPOST('ya', 'int') ?: ((int)date('Y') + 1);  // Year of Assessment default = current year + 1 (i.e. if 2026, YA=2027)
-$fkUser  = GETPOST('fk_user', 'int');
+$ya      = (int) GETPOST('ya', 'int');  // Year of Assessment default = current year + 1 (i.e. if 2026, YA=2027)
+if ($ya <= 0) $ya = (int) date('Y') + 1;
 $rowid   = GETPOST('rowid', 'int');
-$canApprove = $user->admin || $user->hasRight('sghr', 'ais', 'confirm');
 
-// CSRF protection for state-changing AIS actions (Dolibarr has no automatic token check by default)
-if (in_array($action, array('refresh_ya', 'confirm_all'), true) && !verifyToken(GETPOST('token', 'aZ09'))) {
-	setEventMessages($langs->trans('InvalidToken'), null, 'errors');
-	$action = '';
+// ── Permissions ──────────────────────────────────────────────────────────────
+// Company-wide AIS functions (review, confirm, IR8A export, full list) are reserved to admins,
+// to the holders of the AIS / IRAS export rights and to company-wide payroll viewers.
+// Team approvers and own viewers never qualify: they only see rows inside their payroll view
+// scope (SQL filter below) and can never run an AIS management action.
+// NB: User::hasRight() has no admin bypass here, so admin is always tested explicitly.
+$isAdmin = !empty($user->admin);
+$isCompanyWide = $isAdmin
+	|| sghr_user_has_any_right($user, array('ais->review', 'ais->confirm', 'export->iras'))
+	|| $payrollScope === 'all';
+// Each management action keeps its own right, and only inside the company-wide set.
+$canManageAIS  = $isCompanyWide && ($isAdmin || sghr_user_has_right($user, 'ais->review'));   // refresh / batch review / mark reviewed
+$canApprove    = $isCompanyWide && ($isAdmin || sghr_user_has_right($user, 'ais->confirm')); // confirm one / confirm all
+$canExportIR8A = $isCompanyWide && ($isAdmin || sghr_user_has_right($user, 'export->iras')); // "Export IR8A XML" link
+// Display-only hint (rows are always filtered by SQL, never by this flag)
+$limitedViewer = !$isCompanyWide;
+
+// Warm the subordinate cache once: the per-row visibility checks below then never query
+if ($payrollScope === 'sub') sghr_get_subordinate_ids($db, $user->id);
+
+// CSRF protection for state-changing AIS actions (Dolibarr has no automatic token check by default).
+// Every write action needs a valid CSRF token AND the company-wide management permission: a team
+// approver can never run an AIS management action, whatever token or rowid is sent.
+if (in_array($action, array('refresh_ya', 'batch_review', 'mark_reviewed', 'confirm_one', 'confirm_all'), true)) {
+	if (!verifyToken(GETPOST('token', 'aZ09'))) {
+		setEventMessages($langs->trans('InvalidToken'), null, 'errors');
+		$action = '';
+	} elseif (!$isCompanyWide) {
+		setEventMessages($langs->trans('NotEnoughPermissions'), null, 'errors');
+		$action = '';
+	}
 }
 
 // Hooks
@@ -57,26 +87,39 @@ $hookmanager->initHooks(array('sghraisreview'));
 if ($action === 'refresh_ya' && $canManageAIS) {
 	// Recompute all rows from payroll records for this YA (income year = YA-1)
 	$incomeYear = $ya - 1;
-	sgpayroll_rebuild_ais_rows($db, $incomeYear, $ya, $user);
-	setEventMessages($langs->trans('AisRowsRefreshed'), null, 'mesgs');
+	$rebuilt = sgpayroll_rebuild_ais_rows($db, $incomeYear, $ya, $user);
+	// A failed write is reported as such (SQL detail stays in the log) instead of a success message
+	if ($rebuilt < 0) {
+		setEventMessages($langs->trans('Error'), null, 'errors');
+	} else {
+		setEventMessages($langs->trans('AisRowsRefreshed'), null, 'mesgs');
+	}
 	header('Location: iras_ais_review.php?ya='.$ya);
 	exit;
 }
 
 if ($action === 'batch_review' && $canManageAIS) {
 	$tms = GETPOST('tms', 'array');
-	if (!empty($tms) && is_array($tms)) {
+	// Integer ids only: the IN list is built from cast values, never from raw input
+	$rowIds = array();
+	foreach ((array) $tms as $v) {
+		$v = (int) $v;
+		if ($v > 0) $rowIds[$v] = $v;
+	}
+	if (!empty($rowIds)) {
 		$db->begin();
 		$sql = "UPDATE ".MAIN_DB_PREFIX."sgpayroll_ais_review";
 		$sql .= " SET status='manager_reviewed', reviewed_by=".(int)$user->id.", reviewed_date=NOW()";
-		$sql .= " WHERE year_of_assessment=".(int)$ya." AND rowid IN (".$db->sanitize(implode(',', array_filter($tms, 'is_numeric'))).")";
+		$sql .= " WHERE year_of_assessment=".(int)$ya." AND entity=".(int)$conf->entity." AND status='draft'"; // draft rows only: a confirmed row can never be regressed
+		$sql .= " AND rowid IN (".implode(',', $rowIds).")";
 		if ($db->query($sql)) {
 			$db->commit();
 			dol_syslog('sgpayroll ais_review: batch reviewed by '.$user->id, LOG_INFO);
 			setEventMessages($langs->trans('AisBatchReviewed'), null, 'mesgs');
 		} else {
 			$db->rollback();
-			setEventMessages($db->lasterror(), null, 'errors');
+			dol_syslog('sgpayroll ais_review: batch review db error '.$db->lasterror(), LOG_ERR);
+			setEventMessages($langs->trans('Error'), null, 'errors'); // SQL text stays in the log only
 		}
 	} else {
 		setEventMessages($langs->trans('NoRecordSelected'), null, 'warnings');
@@ -93,7 +136,7 @@ if ($action === 'mark_reviewed' && $rowid && $canManageAIS) {
 	$sql  .= " SET status='manager_reviewed', reviewed_by=".(int)$user->id.",";
 	$sql  .= " reviewed_date=NOW(), discrepancy_flag=".(int)$flag.",";
 	$sql  .= " notes='".$db->escape($notes)."'";
-	$sql  .= " WHERE rowid=".(int)$rowid." AND year_of_assessment=".(int)$ya;
+	$sql  .= " WHERE rowid=".(int)$rowid." AND year_of_assessment=".(int)$ya." AND entity=".(int)$conf->entity." AND status='draft'"; // draft rows only: a confirmed row can never be regressed
 	if ($db->query($sql)) {
 		$db->commit();
 		dol_syslog('sgpayroll ais_review: marked reviewed rowid='.$rowid.' by user='.$user->id, LOG_INFO);
@@ -101,7 +144,7 @@ if ($action === 'mark_reviewed' && $rowid && $canManageAIS) {
 	} else {
 		$db->rollback();
 		dol_syslog('sgpayroll ais_review: db error '.$db->lasterror(), LOG_ERR);
-		setEventMessages($db->lasterror(), null, 'errors');
+		setEventMessages($langs->trans('Error'), null, 'errors'); // SQL text stays in the log only
 	}
 	header('Location: iras_ais_review.php?ya='.$ya);
 	exit;
@@ -111,7 +154,7 @@ if ($action === 'confirm_all' && $canApprove) {
 	$db->begin();
 	$sql  = "UPDATE ".MAIN_DB_PREFIX."sgpayroll_ais_review";
 	$sql .= " SET status='approver_confirmed', confirmed_by=".(int)$user->id.", confirmed_date=NOW()";
-	$sql .= " WHERE year_of_assessment=".(int)$ya." AND status='manager_reviewed'";
+	$sql .= " WHERE year_of_assessment=".(int)$ya." AND entity=".(int)$conf->entity." AND status='manager_reviewed'";
 	if ($db->query($sql)) {
 		$db->commit();
 		dol_syslog('sgpayroll ais_review: confirmed all for ya='.$ya.' by user='.$user->id, LOG_INFO);
@@ -120,7 +163,7 @@ if ($action === 'confirm_all' && $canApprove) {
 		// ── Auto-archive IR8A PDFs for all confirmed employees ────────────────
 		$sqlEmp  = "SELECT ar.fk_user, u.lastname, u.firstname, e.nric_fin";
 		$sqlEmp .= " FROM ".MAIN_DB_PREFIX."sgpayroll_ais_review ar";
-		$sqlEmp .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = ar.fk_user";
+		$sqlEmp .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = ar.fk_user AND u.entity IN (".getEntity('user').")";
 		$sqlEmp .= " LEFT JOIN ".MAIN_DB_PREFIX."sgpayroll_employee e ON e.fk_user = ar.fk_user AND e.entity = ar.entity";
 		$sqlEmp .= " WHERE ar.year_of_assessment = ".(int)$ya." AND ar.status = 'approver_confirmed'";
 		$sqlEmp .= " AND ar.entity = ".(int)$conf->entity;
@@ -129,17 +172,42 @@ if ($action === 'confirm_all' && $canApprove) {
 		$pdfFail = 0;
 		if ($resEmp) {
 			// Load PDF class if available
-			$pdfClassFile = dol_buildpath('/sghr/core/modules/sghr/core/modules/sghr/pdf/pdf_ir8a_sgpayroll.class.php', 0);
+			$pdfClassFile = dol_buildpath('/sghr/core/modules/sgpayroll/pdf/pdf_ir8a_sgpayroll.class.php', 0);
 			$hasPdfClass  = file_exists($pdfClassFile);
 			if ($hasPdfClass) {
-				dol_include_once('sghr/core/modules/sghr/core/modules/sghr/pdf/pdf_ir8a_sgpayroll.class.php');
+				dol_include_once('sghr/core/modules/sgpayroll/pdf/pdf_ir8a_sgpayroll.class.php');
 			}
 
+			// Batch first: every employee is loaded into memory, the loop only generates files
+			// (no SQL inside) and the document records are written once at the end.
+			$empList = array();
 			while ($emp = $db->fetch_object($resEmp)) {
-				$fkUser = (int)$emp->fk_user;
+				$empList[] = $emp;
+			}
+			$db->free($resEmp);
+
+			// Lookup moved out of the loop: archives already recorded for this YA (the table has
+			// no unique key, so INSERT IGNORE alone would duplicate them on every confirmation)
+			$docType  = 'IR8A'; // key of the vault document types (documents_list.php)
+			$docLabel = 'IR8A YA '.(int)$ya;
+			$existing = array();
+			if (!empty($empList)) {
+				$empIds = array();
+				foreach ($empList as $emp) $empIds[(int) $emp->fk_user] = (int) $emp->fk_user;
+				$sqlEx  = "SELECT DISTINCT fk_user FROM ".MAIN_DB_PREFIX."sgpayroll_documents";
+				$sqlEx .= " WHERE doc_type = '".$db->escape($docType)."' AND doc_label = '".$db->escape($docLabel)."'";
+				$sqlEx .= " AND entity = ".(int) $conf->entity." AND fk_user IN (".implode(',', $empIds).")";
+				$resEx = $db->query($sqlEx);
+				while ($resEx && ($o = $db->fetch_object($resEx))) $existing[(int) $o->fk_user] = 1;
+				if ($resEx) $db->free($resEx);
+			}
+
+			$insertRows = array(); // VALUES tuples of the single multi-row INSERT
+			foreach ($empList as $emp) {
+				$empUserId = (int) $emp->fk_user;
 
 				// Build archive path: DOL_DATA_ROOT/sghr/{entity}/{fk_user}/IR8A_{YA}.pdf
-				$dirPath = DOL_DATA_ROOT.'/sghr/'.(int)$conf->entity.'/'.$fkUser;
+				$dirPath = DOL_DATA_ROOT.'/sghr/'.(int)$conf->entity.'/'.$empUserId;
 				dol_mkdir($dirPath);
 				$pdfPath = $dirPath.'/IR8A_'.(int)$ya.'.pdf';
 
@@ -148,34 +216,42 @@ if ($action === 'confirm_all' && $canApprove) {
 					try {
 						$doc = new pdf_ir8a_sgpayroll($db);
 						if (method_exists($doc, 'write_file_for_user')) {
-							$ret = $doc->write_file_for_user($fkUser, (int)$ya, $pdfPath, $langs);
+							$ret = $doc->write_file_for_user($empUserId, (int)$ya, $pdfPath, $langs);
 							$generated = ($ret > 0);
 						}
 					} catch (Exception $e) {
-						dol_syslog('sgpayroll IR8A pdf error fk_user='.$fkUser.': '.$e->getMessage(), LOG_WARNING);
+						dol_syslog('sgpayroll IR8A pdf error fk_user='.$empUserId.': '.$e->getMessage(), LOG_WARNING);
 					}
 				}
 
 				if (!$generated) {
-					// Fallback: create a minimal placeholder text record
+					// Fallback: a minimal placeholder text record is left on disk for diagnosis only.
+					// It is NOT registered in the employee vault (no real IR8A = archive failure).
 					$placeholder = "IR8A YA {$ya} — ".sgpayroll_format_employee_name($emp->firstname, $emp->lastname).' ('.(string)($emp->nric_fin ?? 'N/A').")\nGenerated: ".date('Y-m-d H:i:s')."\nStatus: Confirmed\nNote: Full PDF requires pdf_ir8a_sgpayroll class.";
 					file_put_contents($pdfPath.'.txt', $placeholder);
-					$pdfPath .= '.txt';
-					$generated = true;
 				}
 
 				if ($generated) {
-					// Record in sgpayroll_documents table
-					$label   = 'IR8A YA '.(int)$ya;
-					$docType = 'ir8a';
-					$sqlDoc  = "INSERT IGNORE INTO ".MAIN_DB_PREFIX."sgpayroll_documents";
-					$sqlDoc .= " (fk_user, document_type, label, file_path, upload_date, entity)";
-					$sqlDoc .= " VALUES (".$fkUser.",'".($db->escape($docType))."','".($db->escape($label))."'";
-					$sqlDoc .= ",'".($db->escape($pdfPath))."',NOW(),".(int)$conf->entity.")";
-					$db->query($sqlDoc); // Ignore errors (table may vary)
+					// File path stored relative to DOL_DATA_ROOT (vault convention, see documents_list.php).
+					// Only a real IR8A PDF is registered: a placeholder text file is never exposed to the employee.
+					$relPath = 'sghr/'.(int)$conf->entity.'/'.$empUserId.'/'.basename($pdfPath);
+					if (!isset($existing[$empUserId])) {
+						$insertRows[] = "(".$empUserId.",'".$db->escape($docType)."','".$db->escape($docLabel)."','"
+							.$db->escape($relPath)."',NOW(),".(int)$conf->entity.",".(int)$user->id.")";
+					}
 					$pdfOk++;
 				} else {
 					$pdfFail++;
+				}
+			}
+
+			// One multi-row INSERT for the whole batch (chunked only to stay well below packet limits)
+			foreach (array_chunk($insertRows, 200) as $chunk) {
+				$sqlDoc  = "INSERT INTO ".MAIN_DB_PREFIX."sgpayroll_documents";
+				$sqlDoc .= " (fk_user, doc_type, doc_label, file_path, date_creation, entity, fk_user_creat)";
+				$sqlDoc .= " VALUES ".implode(',', $chunk);
+				if (!$db->query($sqlDoc)) {
+					dol_syslog('sgpayroll ais_review: IR8A archive record insert error '.$db->lasterror(), LOG_ERR);
 				}
 			}
 
@@ -191,7 +267,7 @@ if ($action === 'confirm_all' && $canApprove) {
 	} else {
 		$db->rollback();
 		dol_syslog('sgpayroll ais_review: error '.$db->lasterror(), LOG_ERR);
-		setEventMessages($db->lasterror(), null, 'errors');
+		setEventMessages($langs->trans('Error'), null, 'errors'); // SQL text stays in the log only
 	}
 	header('Location: iras_ais_review.php?ya='.$ya);
 	exit;
@@ -201,13 +277,14 @@ if ($action === 'confirm_one' && $rowid && $canApprove) {
 	$db->begin();
 	$sql  = "UPDATE ".MAIN_DB_PREFIX."sgpayroll_ais_review";
 	$sql .= " SET status='approver_confirmed', confirmed_by=".(int)$user->id.", confirmed_date=NOW()";
-	$sql .= " WHERE rowid=".(int)$rowid." AND year_of_assessment=".(int)$ya;
+	$sql .= " WHERE rowid=".(int)$rowid." AND year_of_assessment=".(int)$ya." AND entity=".(int)$conf->entity." AND status='manager_reviewed'"; // workflow: only a reviewed row can be confirmed
 	if ($db->query($sql)) {
 		$db->commit();
 		dol_syslog('sgpayroll ais_review: confirmed one rowid='.$rowid.' by user='.$user->id, LOG_INFO);
 	} else {
 		$db->rollback();
-		setEventMessages($db->lasterror(), null, 'errors');
+		dol_syslog('sgpayroll ais_review: confirm one db error '.$db->lasterror(), LOG_ERR);
+		setEventMessages($langs->trans('Error'), null, 'errors'); // SQL text stays in the log only
 	}
 	header('Location: iras_ais_review.php?ya='.$ya);
 	exit;
@@ -217,11 +294,16 @@ if ($action === 'confirm_one' && $rowid && $canApprove) {
 $sql  = "SELECT ar.*, u.lastname, u.firstname, u.login,";
 $sql .= " e.citizenship, e.id_type, e.nric_fin, e.employment_type";
 $sql .= " FROM ".MAIN_DB_PREFIX."sgpayroll_ais_review ar";
-$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = ar.fk_user";
+$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = ar.fk_user AND u.entity IN (".getEntity('user').")";
 $sql .= " LEFT JOIN ".MAIN_DB_PREFIX."sgpayroll_employee e ON e.fk_user = ar.fk_user AND e.entity = ar.entity";
 $sql .= " WHERE ar.year_of_assessment = ".(int)$ya." AND ar.entity = ".(int)$conf->entity;
-if ($ownOnlyAIS) {
-	$sql .= " AND ar.fk_user = ".(int)$user->id;
+if ($isCompanyWide) {
+	// Company-wide AIS functions (review / confirm / export): full entity list.
+} else {
+	// Team / own viewers: rows inside their payroll view scope, drafts hidden like on the
+	// payslip list (sghr_payroll_hide_draft_sql mirrors sghr_can_view_payroll_line).
+	$sql .= sghr_payroll_restrict_sql($db, $user, 'view', 'ar.fk_user');
+	$sql .= sghr_payroll_hide_draft_sql($db, $user, 'ar.fk_user', 'ar.status');
 }
 $sql .= " ORDER BY u.lastname, u.firstname";
 $res  = $db->query($sql);
@@ -374,15 +456,16 @@ if ($canManageAIS) {
 		print '<button name="action" value="confirm_all" class="butAction">'.$langs->trans("ConfirmAllReviewed").' ('.$cntReviewed.')</button></form>';
 	}
 }
-if ($cntConfirmed > 0) {
-	print '<a href="export/iras_ir8a_export.php?ya='.$ya.'" class="butAction">'.img_picto('', 'download', 'class="paddingright"').$langs->trans('ExportIR8AXML').'</a>';
+// IR8A XML export is a company-wide function: admin or export->iras only
+if ($canExportIR8A && $cntConfirmed > 0) {
+	print '<a href="export/iras_ir8a_export.php?ya='.(int)$ya.'" class="butAction">'.img_picto('', 'download', 'class="paddingright"').$langs->trans('ExportIR8AXML').'</a>';
 }
 // Add portal links logic
 print sgpayroll_portal_links('ais');
 print '</div>'; // end right
 print '</div>'; // end header bar
 
-if ($ownOnlyAIS && empty($rows)) {
+if ($limitedViewer && empty($rows)) {
 	print '<div class="info">'.img_picto('', 'info', 'class="paddingright"').$langs->trans('NoAisDataForYouYet').'</div>';
 	print '</div>'; // end dashboard
 	llxFooter(); exit;
@@ -429,11 +512,9 @@ print '</div>'; // end stats container
 
 // Main review table
 $hasDrafts = false;
-print '<form method="POST" action="iras_ais_review.php" id="form_ais">';
-print '<input type="hidden" name="action" value="batch_review">';
-print '<input type="hidden" name="token" value="'.newToken().'">';
-print '<input type="hidden" name="ya" value="'.$ya.'">';
-
+// The batch form never wraps the table: a <form> cannot be nested, and the rows carry their own
+// "Confirm" form (the browser would drop the inner form and merge its fields into the batch form).
+// The draft checkboxes join the batch form, printed below the table, through the form attribute.
 print '<div class="div-table-responsive">';
 print '<table class="tagtable liste">';
 print '<tr class="liste_titre">';
@@ -447,6 +528,7 @@ foreach ($cols as $c) {
 print '</tr>';
 
 foreach ($rows as $r) {
+	$lineOwnerId = (int) $r->fk_user;
 	// Status CSS Mapping
 	$badgeClass = 'badge-status0'; // Default draft (grey)
 	if ($r->status === 'approver_confirmed')   $badgeClass = 'badge-status4'; // Standard Green
@@ -457,48 +539,57 @@ foreach ($rows as $r) {
 	if ($canManageAIS) {
 		print '<td>';
 		if ($r->status === 'draft') {
-			print '<input type="checkbox" name="tms[]" value="'.$r->rowid.'" class="ais_checkbox">';
+			print '<input type="checkbox" name="tms[]" value="'.(int)$r->rowid.'" class="ais_checkbox" form="form_ais">';
 			$hasDrafts = true;
 		}
 		print '</td>';
 	}
-	print '<td><a href="employee_card.php?fk_user='.$r->fk_user.'">'.dol_escape_htmltag(sgpayroll_format_employee_name($r->firstname, $r->lastname)).'</a>'.$flagHtml.'</td>';
+	$employeeName = dol_escape_htmltag(sgpayroll_format_employee_name($r->firstname, $r->lastname));
+	// Employee profile link only when that page would open for this viewer (same rule as its gate)
+	$canOpenCard = $isAdmin || sghr_user_has_any_right($user, array('employee->read', 'employee->write'))
+		|| ($lineOwnerId === (int)$user->id && sghr_has_selfservice_access($db, $user));
+	print '<td>'.($canOpenCard ? '<a href="employee_card.php?fk_user='.$lineOwnerId.'">'.$employeeName.'</a>' : $employeeName).$flagHtml.'</td>';
 	print '<td>'.dol_escape_htmltag($r->id_type).'</td>';
 	print '<td>'.dol_escape_htmltag($r->citizenship).'</td>';
 	print '<td>'.dol_escape_htmltag($r->employment_type).'</td>';
-	print '<td class="right">'.price($r->gross_salary).'</td>';
-	print '<td class="right">'.price($r->bonus).'</td>';
-	print '<td class="right">'.price($r->commission).'</td>';
-	print '<td class="right">'.price($r->transport_allowance).'</td>';
-	print '<td class="right">'.price($r->other_allowances).'</td>';
-	print '<td class="right">'.price($r->overtime_pay).'</td>';
-	print '<td class="right">'.price($r->bik_value).'</td>';
-	print '<td class="right">'.price($r->employee_cpf).'</td>';
-	print '<td class="right"><strong>'.price($r->taxable_income).'</strong></td>';
+	print '<td class="right">'.price((float) $r->gross_salary).'</td>';
+	print '<td class="right">'.price((float) $r->bonus).'</td>';
+	print '<td class="right">'.price((float) $r->commission).'</td>';
+	print '<td class="right">'.price((float) $r->transport_allowance).'</td>';
+	print '<td class="right">'.price((float) $r->other_allowances).'</td>';
+	print '<td class="right">'.price((float) $r->overtime_pay).'</td>';
+	print '<td class="right">'.price((float) $r->bik_value).'</td>';
+	print '<td class="right">'.price((float) $r->employee_cpf).'</td>';
+	print '<td class="right"><strong>'.price((float) $r->taxable_income).'</strong></td>';
 	print '<td><span class="badge '.$badgeClass.'">'.dol_escape_htmltag(ucfirst(str_replace('_',' ',$r->status))).'</span></td>';
 	print '<td>';
 	// Review action (HR Manager)
 	if ($r->status === 'draft' && $canManageAIS) {
-		print '<a href="#" onclick="showReviewDialog('.$r->rowid.','.(int)$r->discrepancy_flag.',\''.dol_escape_js($r->notes??'').'\');" class="button buttongen smallpaddingimp">'.$langs->trans('Review').'</a> ';
+		// The notes travel in a data attribute (HTML-escaped), never as JS code: inside a JS string
+		// built in an onclick attribute, an entity such as &#39; is decoded by the HTML parser.
+		print '<a href="#" onclick="showReviewDialog('.(int)$r->rowid.','.(int)$r->discrepancy_flag.', this)" data-notes="'.dol_escape_htmltag((string)($r->notes ?? ''), 1, 1).'" class="button buttongen smallpaddingimp">'.$langs->trans('Review').'</a> ';
 	}
 	// Confirm action (HR Approver)
 	if ($r->status === 'manager_reviewed' && $canApprove) {
 		print '<form method="POST" action="iras_ais_review.php" style="display:inline">';
 		print '<input type="hidden" name="action" value="confirm_one">';
-		print '<input type="hidden" name="rowid" value="'.$r->rowid.'">';
+		print '<input type="hidden" name="rowid" value="'.(int)$r->rowid.'">';
 		print '<input type="hidden" name="ya" value="'.$ya.'">';
 		print '<input type="hidden" name="token" value="'.newToken().'">';
 		print '<input type="submit" value="'.$langs->trans('Confirm').'" class="button buttongen smallpaddingimp">';
 		print '</form>';
 	}
-	// Monthly breakdown drill-down
-	$payslip_list_url = 'payslip_list.php?mode=own&fk_user='.$r->fk_user.'&search_year='.($ya - 1);
-	print '<a href="'.$payslip_list_url.'" class="button buttongen smallpaddingimp" title="'.$langs->trans('ViewPayslips').'">';
-	print img_picto('', 'search').'</a>';
-	// IR8A PDF download
-	$ir8a_url = './export/pdf_ir8a.php?user_id='.$r->fk_user.'&ya='.$ya;
-	print '<a href="'.$ir8a_url.'" class="button buttongen smallpaddingimp" target="_blank" title="'.$langs->trans('DownloadIR8A').'">';
-	print img_picto('', 'pdf').'</a>';
+	// Drill-downs (payslip list, IR8A PDF) only for rows this viewer may see as a payroll line
+	if (sghr_can_view_payroll_line($db, $user, $lineOwnerId, $r->status)) {
+		// Monthly breakdown drill-down
+		$payslip_list_url = 'payslip_list.php?fk_user='.$lineOwnerId.'&search_year='.((int)$ya - 1);
+		print '<a href="'.$payslip_list_url.'" class="button buttongen smallpaddingimp" title="'.$langs->trans('ViewPayslips').'">';
+		print img_picto('', 'search').'</a>';
+		// IR8A PDF download
+		$ir8a_url = './export/pdf_ir8a.php?user_id='.$lineOwnerId.'&ya='.(int)$ya;
+		print '<a href="'.$ir8a_url.'" class="button buttongen smallpaddingimp" target="_blank" rel="noopener" title="'.$langs->trans('DownloadIR8A').'">';
+		print img_picto('', 'pdf').'</a>';
+	}
 	print '</td>';
 	print '</tr>';
 }
@@ -510,11 +601,15 @@ if (empty($rows)) {
 print '</table></div>';
 
 if ($canManageAIS && !empty($rows) && $hasDrafts) {
+	print '<form method="POST" action="iras_ais_review.php" id="form_ais">';
+	print '<input type="hidden" name="action" value="batch_review">';
+	print '<input type="hidden" name="token" value="'.newToken().'">';
+	print '<input type="hidden" name="ya" value="'.$ya.'">';
 	print '<div class="tabsAction">';
 	print '<button type="submit" class="butAction">'.$langs->trans('MarkSelectedAsReviewed').'</button>';
 	print '</div>';
+	print '</form>';
 }
-print '</form>';
 
 print '<script>
 function toggleAllAIS(master) {
@@ -552,10 +647,10 @@ function toggleAllAIS(master) {
   </form>
 </div>
 <script>
-function showReviewDialog(rowid, flag, notes) {
+function showReviewDialog(rowid, flag, el) {
     document.getElementById('reviewRowid').value = rowid;
     document.getElementById('discrepancyFlag').checked = (flag == 1);
-    document.getElementById('reviewNotes').value = notes;
+    document.getElementById('reviewNotes').value = (el && el.getAttribute('data-notes')) ? el.getAttribute('data-notes') : '';
     jQuery('#reviewDialog').dialog({
         title: '<?php echo dol_escape_js($langs->trans("ReviewEmployeeAIS")); ?>',
         width: 500,

@@ -26,12 +26,15 @@ class Cv extends Commonobject{
 
 		$sql  = "INSERT INTO " . MAIN_DB_PREFIX .get_class($this)." ( ";
 
+		$sql_column = '';
+		$sql_value = '';
 		foreach ($insert as $column => $value) {
-			$alias = (is_numeric($value)) ? "" : "'";
-			if($value != ""){
-				$sql_column .= " , `".$column."`";
-				$sql_value .= " , ".$alias.$value.$alias;
-			}
+			if (!is_scalar($value) || $value === '') continue;
+			$column = preg_replace('/[^a-zA-Z0-9_]/', '', $column);
+			if ($column === '') continue;
+			// Plain decimal values are kept unquoted, any other value is escaped as a single-quoted string (SQL injection fix).
+			$sql_column .= " , `".$column."`";
+			$sql_value .= (is_numeric($value) && preg_match('/^-?\d+(\.\d+)?$/D', (string) $value)) ? " , ".$value : " , '".$this->db->escape((string) $value)."'";
 		}
 
 		$sql .= substr($sql_column, 2)." ) VALUES ( ".substr($sql_value, 2)." )";
@@ -41,7 +44,7 @@ class Cv extends Commonobject{
 		if (!$resql) {
 			$this->db->rollback();
 			$this->errors[] = 'Error '.get_class($this).' '. $this->db->lasterror();
-			print_r($this->errors);die();
+			dol_syslog(__METHOD__.' '.$this->db->lasterror(), LOG_ERR);
 			return 0;
 		} 
 		// return $this->db->db->insert_id;
@@ -57,15 +60,19 @@ class Cv extends Commonobject{
 
         $sql = 'UPDATE ' . MAIN_DB_PREFIX .get_class($this). ' SET ';
 
+        global $conf;
         if (count($data) && is_array($data))
             foreach ($data as $key => $val) {
-                $val = is_numeric($val) ? $val : '"'. $val .'"';
-                $val = ($val == '') ? 'NULL' : $val;
+                $key = preg_replace('/[^a-zA-Z0-9_]/', '', $key);
+                if ($key === '' || (!is_scalar($val) && $val !== null)) continue;
+                // Plain decimal values are kept unquoted, any other value is escaped as a single-quoted string (SQL injection fix).
+                if (is_numeric($val) && preg_match('/^-?\d+(\.\d+)?$/D', (string) $val)) $val = (string) $val;
+                else $val = "'".$this->db->escape((string) $val)."'";
                 $sql .= '`'. $key. '` = '. $val .',';
             }
 
         $sql  = substr($sql, 0, -1);
-        $sql .= ' WHERE rowid = ' . $id;
+        $sql .= ' WHERE rowid = ' . (int) $id . ' AND entity = ' . (int) $conf->entity;
         // die($sql);
 
         $resql = $this->db->query($sql);
@@ -82,7 +89,8 @@ class Cv extends Commonobject{
 	{
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
-		$sql 	= 'DELETE FROM ' . MAIN_DB_PREFIX .get_class($this).' WHERE rowid = ' . $this->rowid;
+		global $conf;
+		$sql 	= 'DELETE FROM ' . MAIN_DB_PREFIX .get_class($this).' WHERE rowid = ' . (int) $this->rowid.' AND entity = ' . (int) $conf->entity;
 		$resql 	= $this->db->query($sql);
 		
 		if (!$resql) {
@@ -109,14 +117,14 @@ class Cv extends Commonobject{
 		}
 		
 		if (!empty($sortfield)) {
-			$sql .= $this->db->order($sortfield, $sortorder);
+			$sql .= $this->db->order(preg_replace('/[^a-zA-Z0-9_]/', '', $sortfield), preg_match('/^(asc|desc)$/i', $sortorder) ? strtoupper($sortorder) : 'ASC');
 		}
 
 		if (!empty($limit)) {
 			if($offset==1)
-				$sql .= " limit ".$limit;
+				$sql .= " limit ".(int) $limit;
 			else
-				$sql .= " limit ".$offset.",".$limit;				
+				$sql .= " limit ".(int) $offset.",".(int) $limit;				
 		}
 
 		// die($sql);
@@ -160,7 +168,7 @@ class Cv extends Commonobject{
 
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
-		$sql = 'SELECT * FROM ' . MAIN_DB_PREFIX .get_class($this). ' WHERE rowid = ' . $id;
+		$sql = 'SELECT * FROM ' . MAIN_DB_PREFIX .get_class($this). ' WHERE rowid = ' . (int) $id;
         $sql .= ' AND entity='.$conf->entity;
 		$resql = $this->db->query($sql);
 		if ($resql) {
@@ -206,7 +214,9 @@ class Cv extends Commonobject{
 	    $moreforfilter.='<select width="100%" '.$attr.' class="flat" id="select_'.$id.'" name="'.$name.'">';
 	    if ($showempty) $moreforfilter.='<option value="0">&nbsp;</option>';
 
-    	$sql = "SELECT ".$val.",".$opt." FROM ".MAIN_DB_PREFIX.get_class($this);
+    	$val = preg_replace('/[^a-zA-Z0-9_]/', '', $val);
+    	$opt = preg_replace('/[^a-zA-Z0-9_]/', '', $opt);
+    	$sql = "SELECT `".$val."`,`".$opt."` FROM ".MAIN_DB_PREFIX.get_class($this);
         $sql .= ' WHERE entity='.$conf->entity;
 
 		//echo $sql."<br>";
@@ -216,9 +226,9 @@ class Cv extends Commonobject{
 			$num = $this->db->num_rows($resql);
 
 			while ($obj = $this->db->fetch_object($resql)) {
-				$moreforfilter.='<option value="'.$obj->$val.'"';
+				$moreforfilter.='<option value="'.dol_escape_htmltag($obj->$val).'"';
 	            if ($obj->$val == $selected) $moreforfilter.=' selected';
-	            $moreforfilter.='>'.$obj->$opt.'</option>';
+	            $moreforfilter.='>'.dol_escape_htmltag($obj->$opt).'</option>';
 			}
 			$this->db->free($resql);
 		}
@@ -261,7 +271,7 @@ class Cv extends Commonobject{
             $result .= $linkstart;
             if ($withpicto) 
                 $result.= '<img height="16" src="'.dol_buildpath('/sghr/cv/img/object_ecv.png',1).'" >&nbsp;';
-            if ($withpicto != 2) $result.= $ref;
+            if ($withpicto != 2) $result.= dol_escape_htmltag($ref);
         }
 
         $result .= $linkend;
@@ -308,7 +318,7 @@ class Cv extends Commonobject{
     public function getYears($debut="debut")
     {
     	global $conf;
-        $sql = 'SELECT YEAR('.$debut.') as years FROM ' . MAIN_DB_PREFIX.get_class($this);
+        $sql = 'SELECT YEAR('.preg_replace('/[^a-zA-Z0-9_]/', '', $debut).') as years FROM ' . MAIN_DB_PREFIX.get_class($this);
         $sql .= ' WHERE entity='.$conf->entity;
 
         $resql = $this->db->query($sql);
@@ -328,7 +338,7 @@ class Cv extends Commonobject{
     public function getmonth($year)
     {
     	global $conf;
-        $sql = 'SELECT MONTH(debut) as years FROM ' . MAIN_DB_PREFIX.get_class($this).' WHERE YEAR(debut) = '.$year;
+        $sql = 'SELECT MONTH(debut) as years FROM ' . MAIN_DB_PREFIX.get_class($this).' WHERE YEAR(debut) = '.(int) $year;
         $sql .= ' AND entity='.$conf->entity;
         $resql  = $this->db->query($sql);
         $years = array();
@@ -355,16 +365,16 @@ class Cv extends Commonobject{
 	    if ($showempty) $moreforfilter.='<option value="0">&nbsp;</option>';
 
     	$sql= "SELECT * FROM ".MAIN_DB_PREFIX."user";
-    	$sql .= ' WHERE entity = '.$conf->entity.' OR entity=0 OR entity IS NULL';
+    	$sql .= ' WHERE entity IN ('.getEntity('user').')';
 
     	$resql = $this->db->query($sql);
 		if ($resql) {
 			$num = $this->db->num_rows($resql);
 			
 			while ($obj = $this->db->fetch_object($resql)) {
-				$moreforfilter.='<option value="'.$obj->$val.'" data-ref="'.$obj->$opt.'"';
+				$moreforfilter.='<option value="'.dol_escape_htmltag($obj->$val).'" data-ref="'.dol_escape_htmltag($obj->$opt).'"';
 	            if ($obj->$val == $selected) $moreforfilter.=' selected';
-	            $moreforfilter.='>'.$obj->lastname.' '.$obj->firstname.'</option>';
+	            $moreforfilter.='>'.dol_escape_htmltag($obj->lastname.' '.$obj->firstname).'</option>';
 			}
 			$this->db->free($resql);
 		}
@@ -393,9 +403,9 @@ class Cv extends Commonobject{
 			$num = $this->db->num_rows($resql);
 			
 			while ($obj = $this->db->fetch_object($resql)) {
-				$moreforfilter.='<option value="'.$obj->$val.'"';
+				$moreforfilter.='<option value="'.dol_escape_htmltag($obj->$val).'"';
 	            if ($obj->$val == $selected) $moreforfilter.=' selected';
-	            $moreforfilter.='>'.$obj->lastname.' '.$obj->firstname.'</option>';
+	            $moreforfilter.='>'.dol_escape_htmltag($obj->lastname.' '.$obj->firstname).'</option>';
 			}
 			$this->db->free($resql);
 		}
@@ -460,6 +470,9 @@ class Cv extends Commonobject{
         $modcore = new modecv($this->db);
         
         $lastversion    = $modcore->version;
+        if (!function_exists('dolibarr_set_const')) {
+            require_once DOL_DOCUMENT_ROOT.'/core/lib/admin.lib.php';
+        }
         $currentversion = dolibarr_get_const($this->db, 'ECV_LAST_VERSION_OF_MODULE', $conf->entity);
         if (!$currentversion || ($currentversion && $lastversion != $currentversion)){
             $res = $this->InitEcv();

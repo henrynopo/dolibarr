@@ -6,11 +6,15 @@ if (! $res && file_exists("../../../../main.inc.php")) $res=@include("../../../.
 if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../../../../main.inc.php"); // sghr deeper
 if (! $res && file_exists("../../main.inc.php")) $res=@include("../../main.inc.php");       // For root directory
 if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main.inc.php"); // For "custom" 
+if (! $res) { die('Include of main fails'); }
 
 dol_include_once('/sghr/employeedocs/class/type_document.class.php');
 dol_include_once('/core/class/html.form.class.php');
+dol_include_once('/sghr/lib/sghr.lib.php');
 
 $langs->load('employeedocs@sghr');
+$langs->load('sghr@sghr');   // InvalidToken
+$langs->load('errors');
 
 $modname = $langs->trans("type_document");
 
@@ -21,36 +25,54 @@ $form           = new Form($db);
 // Get parameters
 $request_method = $_SERVER['REQUEST_METHOD'];
 $action         = GETPOST('action', 'alpha');
-$page           = GETPOST('page');
-$id             = (int) ( (!empty($_GET['id'])) ? $_GET['id'] : GETPOST('id') ) ;
+$page           = GETPOST('page', 'int');
+$id             = GETPOST('id', 'int');
 
 
-if(!empty($id)){
-    $object = new type_document($db);
-    $object->fetch($id);
-    if (!($object->rowid > 0))
-    {
-        $langs->load("errors");
-        print($langs->trans('ErrorRecordNotFound'));
-        exit;
-    }
-} 
-
-$error  = false;
-if (!$user->rights->sghr->docs->read) {
+// Entry gate: module enabled, authenticated internal user, sghr documents read right
+if (!isModEnabled('sghr') || empty($user->id) || $user->socid > 0) {
+    accessforbidden();
+}
+$docs_write  = ($user->admin || $user->hasRight('sghr', 'docs', 'write'));
+$docs_delete = ($user->admin || $user->hasRight('sghr', 'docs', 'delete'));
+if (!($user->admin || $user->hasRight('sghr', 'docs', 'read'))) {
+    accessforbidden();
+}
+// Right of each action: add/edit need docs->write, every deletion needs docs->delete
+if (in_array($action, array("add", "edit", "create", "update"), true) && !$docs_write) {
+    accessforbidden();
+}
+if (in_array($action, array("delete", "confirm_delete"), true) && !$docs_delete) {
     accessforbidden();
 }
 
-if(in_array($action, ["add","edit"])) {
-    if (!$user->rights->sghr->docs->write) {
-      accessforbidden();
+// Type shown by the card (fetch() limits to the current entity)
+if ($id > 0) {
+    $result = $type_document->fetch($id);
+    if ($result <= 0)
+    {
+        http_response_code(404);
+        print($langs->trans('ErrorRecordNotFound'));
+        exit;
     }
 }
-if($action == "delete") {
-    if (!$user->rights->sghr->docs->delete) {
-      accessforbidden();
+
+// Every state change is a POST carrying a valid CSRF token: anything else is ignored (message shown by the form)
+if (in_array($action, array('create', 'update', 'confirm_delete'), true) && $request_method === 'POST') {
+    if (!verifyToken(GETPOST('token', 'aZ09'))) {
+        setEventMessages($langs->trans('InvalidToken'), null, 'errors');
+        $action = ($id > 0 ? '' : 'add');
     }
 }
+
+include_once(DOL_DOCUMENT_ROOT.'/core/class/hookmanager.class.php');
+$hookmanager=new HookManager($db);
+$hookmanager->initHooks(array('typedocumentcard'));
+
+$parameters=array();
+$reshook=$hookmanager->executeHooks('doActions',$parameters,$type_document,$action); // See description below
+
+if ($reshook < 0) setEventMessages($hookmanager->error, $hookmanager->errors, 'errors');
 
 // ------------------------------------------------------------------------- Actions "Create/Update/Delete"
 if ($action == 'create' && $request_method === 'POST') {
@@ -62,19 +84,21 @@ if ($action == 'update' && $request_method === 'POST') {
 }
 
 // If delete of request
-if ($action == 'confirm_delete' && GETPOST('confirm') == 'yes' ) {
+if ($action == 'confirm_delete' && $request_method === 'POST' && GETPOST('confirm', 'alpha') == 'yes' ) {
     require_once 'z-actions/show.php';
+}
+
+// Answer "No" to a deletion confirmation: back to the card
+if ($action == 'confirm_delete' && $request_method === 'POST' && GETPOST('confirm', 'alpha') !== 'yes') {
+    header('Location: ./card.php?id='.(int) $id.'&page='.(int) $page);
+    exit;
 }
 
 /* ------------------------ View ------------------------------ */
 
-$morejs  = array();
-llxHeader(array(), $modname,'','','','',$morejs,0,0);
+llxHeader(array(), $modname, '', '', 0, 0, array(), array());
 
-print_fiche_titre($modname);
-
-// Call JS.php
-// require_once 'script/js.php';
+print load_fiche_titre($modname);
 
 // ------------------------------------------------------------------------- Views
 if($action == "add")
@@ -85,13 +109,6 @@ if($action == "edit")
 
 if( ($id && empty($action)) || $action == "delete" )
     require_once 'z-actions/show.php';
-
-?>
-
-<style type="text/css">
-</style>
-
-<?php
 
 llxFooter();
 

@@ -16,6 +16,7 @@
  */
 
 dol_include_once('/sghr/employeedocs/class/EmployeeDocs.class.php');
+dol_include_once('/sghr/lib/sghr.lib.php');
 dol_include_once('/compta/facture/class/facture.class.php');
 
 class Actionsdocsemployes{
@@ -77,7 +78,7 @@ class Actionsdocsemployes{
 	}
 
 	function completeTabsHead($parameters, &$object, &$action, $hookmanager){
-		global $langs, $db;
+		global $langs, $db, $user;
 		$head = $parameters['head'];
 
 		// tab_docsemploye 只存在于 user 卡片;无对象(如 salaries/admin 等设置页)或非 user 对象时直接返回,
@@ -87,7 +88,9 @@ class Actionsdocsemployes{
 		}
 
 		$employeeDocs  = new EmployeeDocs($db);
-		$nbdocs = $employeeDocs->fetchAll('', '', 0, 0, ' AND fk_user = '.((int) $object->id));
+		// Same scope as the list page (employeedocs/index.php): a payslip / an IR8A filed in the vault only
+		// counts for whoever may read the payroll documents of this employee
+		$nbdocs = $employeeDocs->fetchAll('', '', 0, 0, ' AND fk_user = '.((int) $object->id).sghr_legacy_payroll_document_hide_sql($db, $user));
 
 		foreach ($head as $key => $value) {
 			if($head[$key][2] == 'tab_docsemploye' && !empty($nbdocs)){

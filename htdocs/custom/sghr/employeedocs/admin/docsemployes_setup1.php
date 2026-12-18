@@ -19,62 +19,86 @@
 /**
  * 	\file		admin/docsemployes.php
  * 	\ingroup employeedocs
- * 	\brief		This file is an example module setup page
- * 				Put some comments here
+ * 	\brief		Legacy setup page of the "customer portal" (EACCESS_* constants) inherited with the module.
+ * 				Not linked from the module menus, administrators only; it may only write its own constants.
  */
 // Dolibarr environment
+$res=0;
 if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main.inc.php"); // sghr subdir depth
 if (! $res && file_exists("../../../../main.inc.php")) $res=@include("../../../../main.inc.php"); // sghr sub-subdir depth
 if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../../../../main.inc.php"); // sghr deeper
-$res = @include("../../main.inc.php"); // From htdocs directory
-if (! $res) {
-    $res = @include("../../../main.inc.php"); // From "custom" directory
+if (! $res && file_exists("../main.inc.php")) $res=@include("../main.inc.php");       // For root directory
+if (! $res && file_exists("../../main.inc.php")) $res=@include("../../main.inc.php"); // For "custom"
+
+if (! $res) { die("Include of main fails"); }
+
+// Entry gate (first statement after the loader): the setup is for administrators only (internal users)
+if (!isModEnabled('sghr') || empty($user->id) || $user->socid > 0 || empty($user->admin)) {
+    accessforbidden();
 }
 
 // Libraries
 require_once DOL_DOCUMENT_ROOT . "/core/lib/admin.lib.php";
-require_once '../lib/docsemployes.lib.php';
+dol_include_once('/sghr/lib/sghr.lib.php');
 
 // Translations
 $langs->load("employeedocs@sghr");
-
-// Access control
-if (! $user->admin) {
-    accessforbidden();
-}
+$langs->load("admin");
+$langs->load('sghr@sghr');   // InvalidToken
 
 // Parameters
 $action = GETPOST('action', 'alpha');
 
+// Constants this page may write (nothing else can be set or deleted through it), stored for the current entity
+$setupconstants = array(
+    'EACCESS_ROOT_URL', 'EACCESS_TITLE', 'EACCESS_GOBACK_URL', 'EACCESS_PHONE', 'EACCESS_EMAIL', 'EACCESS_PRIMARY_COLOR',
+    'EACCESS_HEADER_IMG', 'EACCESS_ACTIVATE_INVOICES', 'EACCESS_ACTIVATE_PROPALS', 'EACCESS_ACTIVATE_ORDERS',
+    'EACCESS_LOGIN_EXTRA_HTML', 'EACCESS_RGPD_MSG',
+);
+// Constants edited as an HTML text, and the on/off switches (stored as 1, deleted when off)
+$htmlconstants = array('EACCESS_LOGIN_EXTRA_HTML', 'EACCESS_RGPD_MSG');
+$switchconstants = array('EACCESS_ACTIVATE_INVOICES', 'EACCESS_ACTIVATE_PROPALS', 'EACCESS_ACTIVATE_ORDERS');
+
 /*
  * Actions
  */
-if (preg_match('/set_(.*)/',$action,$reg))
-{
-	$code=$reg[1];
-	if (dolibarr_set_const($db, $code, GETPOST($code), 'chaine', 0, '', $conf->entity) > 0)
-	{
-		header("Location: ".$_SERVER["PHP_SELF"]);
-		exit;
-	}
-	else
-	{
-		dol_print_error($db);
-	}
+
+// Every setting change is a POST carrying a valid CSRF token: anything else is ignored (message shown by the page)
+if ($action !== '' && ($_SERVER['REQUEST_METHOD'] !== 'POST' || !verifyToken(GETPOST('token', 'aZ09')))) {
+    setEventMessages($langs->trans('InvalidToken'), null, 'errors');
+    $action = '';
 }
-	
-if (preg_match('/del_(.*)/',$action,$reg))
-{
-	$code=$reg[1];
-	if (dolibarr_del_const($db, $code, 0) > 0)
-	{
-		Header("Location: ".$_SERVER["PHP_SELF"]);
-		exit;
-	}
-	else
-	{
-		dol_print_error($db);
-	}
+
+if (preg_match('/^set_([A-Z0-9_]+)$/', $action, $reg)) {
+    $code = $reg[1];
+    if (!in_array($code, $setupconstants, true)) {
+        setEventMessages($langs->trans('ErrorBadParameters'), null, 'errors');
+    } else {
+        $value = in_array($code, $switchconstants, true) ? 1 : trim(GETPOST($code, in_array($code, $htmlconstants, true) ? 'restricthtml' : 'alpha'));
+        if (dolibarr_set_const($db, $code, $value, 'chaine', 0, '', $conf->entity) > 0) {
+            setEventMessages($langs->trans('SetupSaved'), null, 'mesgs');
+        } else {
+            setEventMessages($langs->trans('Error'), null, 'errors');
+        }
+    }
+    // Post/Redirect/Get: reloading the page must not submit the change again
+    header("Location: ".basename(__FILE__));
+    exit;
+}
+if (preg_match('/^del_([A-Z0-9_]+)$/', $action, $reg)) {
+    $code = $reg[1];
+    if (!in_array($code, $setupconstants, true)) {
+        setEventMessages($langs->trans('ErrorBadParameters'), null, 'errors');
+    } else {
+        if (dolibarr_del_const($db, $code, $conf->entity) > 0) {
+            setEventMessages($langs->trans('SetupSaved'), null, 'mesgs');
+        } else {
+            setEventMessages($langs->trans('Error'), null, 'errors');
+        }
+    }
+    // Post/Redirect/Get: reloading the page must not submit the change again
+    header("Location: ".basename(__FILE__));
+    exit;
 }
 
 /*
@@ -86,34 +110,16 @@ llxHeader('', $langs->trans($page_name));
 // Subheader
 $linkback = '<a href="' . DOL_URL_ROOT . '/admin/modules.php">'
     . $langs->trans("BackToModuleList") . '</a>';
-print_fiche_titre($langs->trans($page_name), $linkback);
+print load_fiche_titre($langs->trans($page_name), $linkback);
 
-// Configuration header
-$head = employeedocsAdminPrepareHead();
-dol_fiche_head(
-    $head,
-    'settings',
-    $langs->trans("ModuleName"),
-    0,
-    "employeedocs@sghr"
-);
-
-if(!dol_include_once('/abricot/inc.core.php')) {
-    print '<div class="error" >'. $langs->trans('AbricotNotFound'). ' <a href="http://wiki.atm-consulting.fr/index.php/Nos_modules_Dolibarr#Abricot" target="_blank">'. $langs->trans('AbricotWiki'). '</a></div>';
-}
+// No configuration tabs: the helper building them belonged to the legacy module and is not available here
 
 // Setup page goes here
 $form=new Form($db);
 $var=false;
 print '<table class="noborder" width="100%">';
 
-dol_include_once('/sghr/employeedocs/www/class/context.class.php');
-$context = Context::getInstance();
-//$context = new Context();
 _print_input_form_part('EACCESS_ROOT_URL',false,'',array('placeholder'=>'http://'),'input','EACCESS_ROOT_URL_HELP');
-print '<tr>';
-print '<td colspan="3" ><a target="_blank" href="'.$context->getRootUrl().'" ><i class="fa fa-arrow-right" ></i> '.$langs->trans('AccessToCustomerGate').'</a></td>'."\n";
-print '</tr>';
 _print_input_form_part('EACCESS_TITLE',false,'',array(),'input','EACCESS_TITLE_HELP');
 _print_input_form_part('EACCESS_GOBACK_URL',false,'',array(),'input','EACCESS_GOBACK_URL_HELP');
 _print_input_form_part('EACCESS_PHONE');
@@ -133,9 +139,6 @@ _print_on_off('EACCESS_ACTIVATE_ORDERS',false, 'EACCESS_need_some_rights');
 
 
 _print_input_form_part('EACCESS_LOGIN_EXTRA_HTML',false,'',array(),'textarea');
-if(empty($conf->global->EACCESS_RGPD_MSG)){
-    dolibarr_set_const($db,'EACCESS_RGPD_MSG',$langs->trans('EACCESS_RGPD_MSG_default',$conf->global->MAIN_INFO_SOCIETE_NOM), 'chaine', 0, '', $conf->entity) ;
-}
 _print_input_form_part('EACCESS_RGPD_MSG',false,'',array(),'textarea');
 
 
@@ -150,7 +153,7 @@ function _print_title($title="")
 {
     global $langs;
     print '<tr class="liste_titre">';
-    print '<td>'.$langs->trans($title).'</td>'."\n";
+    print '<td>'.dol_escape_htmltag($langs->trans($title)).'</td>'."\n";
     print '<td align="center" width="20">&nbsp;</td>';
     print '<td align="center" ></td>'."\n";
     print '</tr>';
@@ -160,20 +163,22 @@ function _print_on_off($confkey, $title = false, $desc ='')
 {
     global $var, $bc, $langs, $conf;
     $var=!$var;
-    
+
+    $is_on = !empty($conf->global->{$confkey});
     print '<tr '.$bc[$var].'>';
-    print '<td>'.($title?$title:$langs->trans($confkey));
+    print '<td>'.($title ? dol_escape_htmltag($title) : dol_escape_htmltag($langs->trans($confkey)));
     if(!empty($desc))
     {
-        print '<br><small>'.$langs->trans($desc).'</small>';
+        print '<br><small>'.dol_escape_htmltag($langs->trans($desc)).'</small>';
     }
     print '</td>';
     print '<td align="center" width="20">&nbsp;</td>';
     print '<td align="center" width="300">';
-    print '<form method="POST" action="'.$_SERVER['PHP_SELF'].'">';
-    print '<input type="hidden" name="token" value="'.$_SESSION['newtoken'].'">';
-    print '<input type="hidden" name="action" value="set_'.$confkey.'">';
-    print ajax_constantonoff($confkey);
+    // The switch is a POST form carrying the CSRF token (a setting never changes through a GET link)
+    print '<form method="POST" action="'.dol_escape_htmltag($_SERVER['PHP_SELF']).'" style="display:inline-block;margin:0;padding:0;">';
+    print '<input type="hidden" name="token" value="'.newToken().'">';
+    print '<input type="hidden" name="action" value="'.($is_on ? 'del_' : 'set_').dol_escape_htmltag($confkey).'">';
+    print '<button type="submit" class="reposition" style="border:0;background:none;padding:0;cursor:pointer;">'.img_picto($langs->trans($is_on ? "Enabled" : "Disabled"), $is_on ? 'switch_on' : 'switch_off').'</button>';
     print '</form>';
     print '</td></tr>';
 }
@@ -182,54 +187,55 @@ function _print_input_form_part($confkey, $title = false, $desc ='', $metas = ar
 {
     global $var, $bc, $langs, $conf, $db;
     $var=!$var;
-    
+
     $form=new Form($db);
-    
+
+    // Current value of the constant (escaped when rendered)
+    $value = (string) getDolGlobalString($confkey);
     $defaultMetas = array(
         'name' => $confkey
     );
-    
+
     if($type!='textarea'){
         $defaultMetas['type']   = 'text';
-        $defaultMetas['value']  = $conf->global->{$confkey};
+        $defaultMetas['value']  = $value;
     }
-    
-    
+
     $metas = array_merge ($defaultMetas, $metas);
     $metascompil = '';
     foreach ($metas as $key => $values)
     {
-        $metascompil .= ' '.$key.'="'.$values.'" ';
+        $metascompil .= ' '.dol_escape_htmltag($key).'="'.dol_escape_htmltag($values).'" ';
     }
-    
+    $label = ($title ? dol_escape_htmltag($title) : dol_escape_htmltag($langs->trans($confkey)));
     print '<tr '.$bc[$var].'>';
     print '<td>';
-    
+
     if(!empty($help)){
-        print $form->textwithtooltip( ($title?$title:$langs->trans($confkey)) , $langs->trans($help),2,1,img_help(1,''));
+        print $form->textwithtooltip($label, dol_escape_htmltag($langs->trans($help)), 2, 1, img_help(1,''));
     }
     else {
-        print $title?$title:$langs->trans($confkey);
+        print $label;
     }
-    
+
     if(!empty($desc))
     {
-        print '<br><small>'.$langs->trans($desc).'</small>';
+        print '<br><small>'.dol_escape_htmltag($langs->trans($desc)).'</small>';
     }
-    
+
     print '</td>';
     print '<td align="center" width="20">&nbsp;</td>';
     print '<td align="right" width="300">';
-    print '<form method="POST" action="'.$_SERVER['PHP_SELF'].'">';
-    print '<input type="hidden" name="token" value="'.$_SESSION['newtoken'].'">';
-    print '<input type="hidden" name="action" value="set_'.$confkey.'">';
+    print '<form method="POST" action="'.dol_escape_htmltag($_SERVER['PHP_SELF']).'">';
+    print '<input type="hidden" name="token" value="'.newToken().'">';
+    print '<input type="hidden" name="action" value="set_'.dol_escape_htmltag($confkey).'">';
     if($type=='textarea'){
-        print '<textarea '.$metascompil.'  >'.dol_htmlentities($conf->global->{$confkey}).'</textarea>';
+        print '<textarea '.$metascompil.'  >'.dol_escape_htmltag($value).'</textarea>';
     }
     else {
         print '<input '.$metascompil.'  />';
     }
-    
+
     print '<input type="submit" class="butAction" value="'.$langs->trans("Modify").'">';
     print '</form>';
     print '</td></tr>';

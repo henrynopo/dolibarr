@@ -20,26 +20,77 @@ require_once DOL_DOCUMENT_ROOT.'/core/class/html.form.class.php';
 dol_include_once('sghr/lib/sghr.lib.php');
 
 if (!isModEnabled('sghr')) accessforbidden();
+// Internal users only: an external user (linked to a third party) never gets a
+// legitimate sghr scope, whatever right row was granted to its account.
+if (empty($user->id) || $user->socid > 0) accessforbidden();
 if (!$user->admin && !$user->hasRight('sghr', 'employee', 'write')) accessforbidden();
 
-$langs->loadLangs(array('sghr@sghr', 'hrm'));
+$langs->loadLangs(array('sghr@sghr', 'hrm', 'errors'));
 $entity = (int)($conf->entity ?? 1);
 $action = GETPOST('action', 'aZ09');
 $rowid  = GETPOSTINT('rowid');
 
 // ── ACTIONS ───────────────────────────────────────────────────────────────────
-if (in_array($action, array('mark_done', 'mark_rejected')) && $rowid) {
+if (in_array($action, array('mark_done', 'mark_rejected'), true)) {
+	// CSRF first: a write must be a POST carrying a valid session token, refused before anything
+	// is read from the request, then the page reloads (post / redirect / get).
+	$isPost = (isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] === 'POST');
+	if (!$isPost || !verifyToken(GETPOST('token', 'aZ09'))) {
+		setEventMessages($langs->trans('InvalidToken'), null, 'errors');
+		header('Location: portal_requests.php');
+		exit;
+	}
+
+	// The request is loaded by rowid + entity (one single-row query), then the ownership rules decide
+	// who may process it, before anything is written.
+	$refusal = $langs->trans('ErrorRecordNotFound');
+	if ($rowid > 0) {
+		$sql  = "SELECT fk_user, status FROM ".MAIN_DB_PREFIX."sgpayroll_portal_requests";
+		$sql .= " WHERE rowid = ".(int) $rowid." AND entity = ".$entity;
+		$resqlReq = $db->query($sql);
+		if (!$resqlReq) {
+			dol_syslog('sgpayroll portal_requests: load failed for request rowid='.$rowid.' '.$db->lasterror(), LOG_ERR);
+			$refusal = $langs->trans('ErrorSQL');
+		} else {
+			$request = $db->fetch_object($resqlReq);
+			$db->free($resqlReq);
+			if ($request) {
+				$refusal = '';
+				// The owner must be a user of the entity space (same rule as the list), and a non-administrator
+				// never processes a request they submitted themself, even with the employee write right.
+				if (!sghr_user_is_in_entity_scope($db, $request->fk_user)) {
+					$refusal = $langs->trans('ErrorRecordNotFound');
+				} elseif (empty($user->admin) && (int) $request->fk_user === (int) $user->id) {
+					$refusal = $langs->trans('NotEnoughPermissions');
+				}
+			}
+		}
+	}
+	if ($refusal !== '') {
+		setEventMessages($refusal, null, 'errors');
+		header('Location: portal_requests.php');
+		exit;
+	}
+
 	$newStatus    = $action === 'mark_done' ? 'done' : 'rejected';
 	$reviewerNote = GETPOST('reviewer_note', 'restricthtml');
+	// Only a request still pending can be reviewed (the form is only offered for
+	// those); an already reviewed request is never overwritten.
 	$sql  = "UPDATE ".MAIN_DB_PREFIX."sgpayroll_portal_requests";
 	$sql .= " SET status='".$db->escape($newStatus)."'";
 	$sql .= ", date_reviewed=NOW(), fk_user_reviewer=".(int)$user->id;
 	$sql .= ", reviewer_note='".$db->escape($reviewerNote)."'";
-	$sql .= " WHERE rowid=".$rowid." AND entity=".$entity;
-	if ($db->query($sql)) {
-		setEventMessages($langs->trans('StatusUpdated'), null, 'mesgs');
+	$sql .= " WHERE rowid=".(int)$rowid." AND entity=".$entity." AND status='pending'";
+	$resql = $db->query($sql);
+	if ($resql) {
+		if ((int) $db->affected_rows($resql) > 0) {
+			setEventMessages($langs->trans('StatusUpdated'), null, 'mesgs');
+		} else {
+			setEventMessages($langs->trans('ErrorRecordNotFound'), null, 'errors');
+		}
 	} else {
-		setEventMessages($db->lasterror(), null, 'errors');
+		dol_syslog('sgpayroll portal_requests: review failed for request rowid='.$rowid.' '.$db->lasterror(), LOG_ERR);
+		setEventMessages(dol_escape_htmltag($db->lasterror()), null, 'errors');
 	}
 	header('Location: portal_requests.php');
 	exit;
@@ -54,22 +105,28 @@ $sql  = "SELECT pr.rowid, pr.fk_user, pr.request_type, pr.note, pr.status,";
 $sql .= " pr.date_request, pr.reviewer_note, pr.fk_user_reviewer,";
 $sql .= " u.lastname, u.firstname, rv.lastname AS rev_lastname, rv.firstname AS rev_firstname";
 $sql .= " FROM ".MAIN_DB_PREFIX."sgpayroll_portal_requests pr";
-$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = pr.fk_user";
-$sql .= " LEFT JOIN ".MAIN_DB_PREFIX."user rv ON rv.rowid = pr.fk_user_reviewer";
+$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = pr.fk_user AND u.entity IN (".getEntity('user').")";
+$sql .= " LEFT JOIN ".MAIN_DB_PREFIX."user rv ON rv.rowid = pr.fk_user_reviewer AND rv.entity IN (".getEntity('user').")";
 $sql .= " WHERE pr.entity = ".$entity;
 if ($searchStatus) $sql .= " AND pr.status = '".$db->escape($searchStatus)."'";
 $sql .= " ORDER BY pr.date_request DESC";
 
 $resql = $db->query($sql);
 $rows  = array();
-if ($resql) while ($obj = $db->fetch_object($resql)) $rows[] = $obj;
+if ($resql) {
+	while ($obj = $db->fetch_object($resql)) $rows[] = $obj;
+	$db->free($resql);
+}
 
 // Summary counts
 $sqlCnt  = "SELECT status, COUNT(*) AS cnt FROM ".MAIN_DB_PREFIX."sgpayroll_portal_requests";
 $sqlCnt .= " WHERE entity =".$entity." GROUP BY status";
 $resCnt  = $db->query($sqlCnt);
 $counts  = array('pending' => 0, 'done' => 0, 'rejected' => 0);
-if ($resCnt) while ($obj = $db->fetch_object($resCnt)) $counts[$obj->status] = (int)$obj->cnt;
+if ($resCnt) {
+	while ($obj = $db->fetch_object($resCnt)) $counts[$obj->status] = (int)$obj->cnt;
+	$db->free($resCnt);
+}
 
 // ── HTML Output ───────────────────────────────────────────────────────────────
 $form = new Form($db);
@@ -137,15 +194,20 @@ foreach ($rows as $req) {
 	print nl2br(dol_escape_htmltag($req->note ?? ''));
 	print '</div>';
 
-	// If pending: action form
+	// If pending: action form, except for a non-administrator on own request (the action refuses it as well)
+	$isOwnRequest = ((int) $req->fk_user === (int) $user->id);
 	if ($req->status === 'pending') {
-		print '<form method="POST" action="portal_requests.php" style="display:inline-block">';
-		print '<input type="hidden" name="token" value="'.newToken().'">';
-		print '<input type="hidden" name="rowid" value="'.(int)$req->rowid.'">';
-		print '<textarea name="reviewer_note" class="flat" rows="2" style="width:60%;margin-right:10px" placeholder="'.$langs->trans('ReviewerNote').'..."></textarea>';
-		print '<button name="action" value="mark_done" class="butAction" style="background:#27ae60"><i class="fas fa-check"></i> '.$langs->trans('MarkDone').'</button>';
-		print '<button name="action" value="mark_rejected" class="butActionDelete" style="margin-left:5px"><i class="fas fa-times"></i> '.$langs->trans('MarkRejected').'</button>';
-		print '</form>';
+		if (!empty($user->admin) || !$isOwnRequest) {
+			print '<form method="POST" action="portal_requests.php" style="display:inline-block">';
+			print '<input type="hidden" name="token" value="'.newToken().'">';
+			print '<input type="hidden" name="rowid" value="'.(int)$req->rowid.'">';
+			print '<textarea name="reviewer_note" class="flat" rows="2" style="width:60%;margin-right:10px" placeholder="'.$langs->trans('ReviewerNote').'..."></textarea>';
+			print '<button name="action" value="mark_done" class="butAction" style="background:#27ae60"><i class="fas fa-check"></i> '.$langs->trans('MarkDone').'</button>';
+			print '<button name="action" value="mark_rejected" class="butActionDelete" style="margin-left:5px"><i class="fas fa-times"></i> '.$langs->trans('MarkRejected').'</button>';
+			print '</form>';
+		} else {
+			print '<div class="opacitymedium">'.$langs->trans('YourChangesArePendingApproval').'</div>';
+		}
 	} else {
 		// Show reviewer response
 		print '<div style="color:#666;font-size:0.9em">';

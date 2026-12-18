@@ -167,3 +167,10 @@ degreesmajors=Degrees/Majors
 recrutement_cours=Recruitment in progress
 recrutement_finalise=Recruitment finalized
 recrutement_arrete=Recruitment stopped
+
+# Keys of the recruitment pages that were missing here (delete confirmation, tag and department labels, rating of 3 stars)
+msgconfirmdelet=Are you sure you want to continue deleting?
+Confirmation=Confirmation
+Tag=Tag
+Department=Department
+Bon=Good

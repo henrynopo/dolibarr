@@ -298,6 +298,9 @@ class SghrCalc
 	 */
 	public static function getStatutoryRateRow($db, $rateType, $payDate, $wageBand = '')
 	{
+		if (!is_object($db)) {
+			return false; // No database (CLI verification): the callers then use their hardcoded defaults
+		}
 		$sql  = "SELECT * FROM ".MAIN_DB_PREFIX."sgpayroll_statutory_rates";
 		$sql .= " WHERE rate_type = '".$db->escape($rateType)."'";
 		$sql .= " AND effective_date <= '".$db->escape($payDate)."'";
@@ -795,6 +798,7 @@ class SghrCalc
 	 */
 	public static function getUplDaysFromHRM($db, $userId, $year, $month)
 	{
+		global $conf;
 		$total = 0;
 		$startDate = sprintf('%04d-%02d-01', $year, $month);
 		$endDate   = date('Y-m-t', strtotime($startDate));
@@ -803,6 +807,7 @@ class SghrCalc
 		$sql .= " FROM ".MAIN_DB_PREFIX."holiday h";
 		$sql .= " INNER JOIN ".MAIN_DB_PREFIX."c_holiday_types t ON t.rowid = h.fk_type";
 		$sql .= " WHERE h.fk_user = ".(int)$userId;
+		$sql .= " AND h.entity = ".(int)$conf->entity; // llx_holiday is per entity: never deduct another entity's leave
 		$sql .= " AND t.code = 'UPL'";
 		$sql .= " AND h.statut = 3"; // Approved
 		$sql .= " AND (";

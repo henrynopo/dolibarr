@@ -1,43 +1,63 @@
 <?php
+// Fragment of a card page (included after its gate): never a direct entry point
+if (!isset($GLOBALS['db']) || !is_object($GLOBALS['db'])) die('Forbidden');
 
 if ($action == 'create' && $request_method === 'POST') {
 
     global $conf;
 
-    $fk_user = GETPOST('fk_user');
-    $date = GETPOST('datehire');
-    $module = GETPOST('cv');
-    $poste = addslashes(GETPOST('poste'));
-    $objectifs = addslashes(GETPOST('objectifs'));
+    $fk_user = (int) GETPOST('fk_user', 'int');
+    $date = cvDateDmyToSql(GETPOST('datehire', 'alphanohtml'));
+    $module = cvAllowedTemplate(GETPOST('cv', 'aZ09'));	// stored template name, later used to build an include path (cv_1|cv_2|cv_3)
+    $poste = GETPOST('poste', 'alphanohtml');	// no addslashes(): Cv::create() escapes the values for the database
+    $objectifs = GETPOST('objectifs', 'alphanohtml');
     $ref='';
     if(!empty(GETPOST('ref'))){
-        $ref = GETPOST('ref');
+        $ref = GETPOST('ref', 'alphanohtml');
     }
     //date
-    $date_ = explode('/', $date);
-    $date = $date_[2]."-".$date_[1]."-".$date_[0];
+    // The date must be a valid dd/mm/YYYY value and the template one of cv_1|cv_2|cv_3, otherwise nothing is saved.
+	if ($date === '' || $module === false) {
+		setEventMessages($langs->trans('ErrorFieldFormat'), null, 'errors');
+		header('Location: ./card.php?action=add&page='.(int) $page);
+		exit;
+	}
+    // $date is already YYYY-MM-DD (cvDateDmyToSql()).
     $insert = array(
         'ref'  =>  $ref,
         'datehire'  =>  $date,
         'poste'  =>  $poste,
         'module'  =>  $module,
-        'entity'  =>  $conf->entity,
+        'entity'  =>  (int) $conf->entity,
         'objectifs'  =>  $objectifs,
     );
 
 
     $MenuMembers=$conf->global->ECV_GENERATE_CV_FOR_ADHERENTS;
     if(isset($MenuMembers) && $MenuMembers > 0){
-        if(GETPOST('useroradherent') == 'ADHERENT'){
+        if(GETPOST('useroradherent', 'aZ09') == 'ADHERENT'){
             $insert['useroradherent'] = 'ADHERENT';
-            $fk_user = GETPOST('fk_adherent');
+            $fk_user = (int) GETPOST('fk_adherent', 'int');
         }
         else
             $insert['useroradherent'] = 'USER';
     }
 
     $insert['fk_user'] = $fk_user;
-    
+
+    // The target must sit in the current entity space (a request-supplied id could otherwise point
+    // to a user or member of another company: cross-entity attach + name leak on the card).
+    // Fails closed: a missing or empty id is refused too. Only checked in USER mode: in ADHERENT mode
+    // $fk_user is an llx_adherent id, and select_adherent() already lists members of the current
+    // entity only (entity = $conf->entity), so a forged id outside the entity cannot be picked.
+    if (!isset($insert['useroradherent']) || $insert['useroradherent'] !== 'ADHERENT') {
+        if ($fk_user <= 0 || !sghr_user_is_in_entity_scope($db, $fk_user)) {
+            setEventMessages($langs->trans('ErrorRecordNotFound'), null, 'errors');
+            header('Location: ./card.php?action=add&page='.(int) $page);
+            exit;
+        }
+    }
+
     $avance = $cvProfile->create($insert, 1);
     $cvProfile->fetch($avance);
 
@@ -60,12 +80,14 @@ if ($action == 'create' && $request_method === 'POST') {
         // $isvalid = $CvLicense->create($dataprs, 1);
 
         //header('Location: index.php?id='.$getMarcheID);
-        header('Location: ./card.php?id='. $avance);
+        header('Location: ./card.php?id='. (int) $avance);
         exit;
     } 
     else {
         // Otherwise we display the request form with the SQL error message
-        header('Location: card.php?action=request&error=SQL_Create&msg='.$cvProfile->error);
+        // SQL error: reported as an event message, never as a detail in the URL
+        setEventMessages($langs->trans('Error'), $cvProfile->errors, 'errors');
+        header('Location: ./card.php?action=add&page='.(int) $page);
         exit;
     }
 }
@@ -73,10 +95,10 @@ if ($action == 'create' && $request_method === 'POST') {
 if($action == "add"){
 
     global $conf;
-    print '<form method="post" action="'.$_SERVER["PHP_SELF"].'" enctype="multipart/form-data" class="competcecv card_ecv">';
+    print '<form method="post" action="'.dol_escape_htmltag($_SERVER["PHP_SELF"]).'" enctype="multipart/form-data" class="competcecv card_ecv"><input type="hidden" name="token" value="'.newToken().'">';
 
     print '<input type="hidden" name="action" value="create" />';
-    print '<input type="hidden" name="page" value="'.$page.'" />';
+    print '<input type="hidden" name="page" value="'.(int) $page.'" />';
     print '<table class="border nc_table_" width="100%">';
     print '<tbody>';
 
@@ -159,7 +181,7 @@ if($action == "add"){
         print '<td colspan="2" >';
         print '<br>';
         print '<input type="submit" value="'.$langs->trans('Validate').'" name="bouton" class="butAction" />';
-        print '<a href="./index.php?page='.$page.'" class="butAction">'.$langs->trans('Cancel').'</a>';
+        print '<a href="./index.php?page='.(int) $page.'" class="butAction">'.$langs->trans('Cancel').'</a>';
     print '</tr>';
     print '</table>';
 
@@ -177,11 +199,11 @@ if($action == "add"){
                 if (this.value == 'ADHERENT') {
                     // $element = 'ADHERENT';
                     $('#useroradherent #adherents').show();
-                    $('#titletdecv').html("<?php echo preg_replace('/\s\s+/', '', html_entity_decode($langs->trans('ecv_Member')) ); ?>");
+                    $('#titletdecv').text("<?php echo dol_escape_js($langs->transnoentities('ecv_Member')); ?>");
                 }
                 else {
                     $('#useroradherent #users').show();
-                    $('#titletdecv').html("<?php echo preg_replace('/\s\s+/', '', html_entity_decode($langs->trans('ecv_employe')) ); ?>");
+                    $('#titletdecv').text("<?php echo dol_escape_js($langs->transnoentities('ecv_employe')); ?>");
                     // $element = 'USER';
                 }
                 // $.ajax({

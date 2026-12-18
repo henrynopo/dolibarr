@@ -4,25 +4,27 @@ if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main
 if (! $res && file_exists("../../../../main.inc.php")) $res=@include("../../../../main.inc.php"); // sghr sub-subdir depth
 if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../../../../main.inc.php"); // sghr deeper
 if (! $res && file_exists("../../main.inc.php")) $res=@include("../../main.inc.php");       // For root directory
-if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main.inc.php"); // For "custom" 
-
+if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main.inc.php"); // For "custom"
+if (! $res) { die('Include of main fails'); }
+// Entry gate, first statement after the loader: module enabled, internal user, recruitment read right
+if (!isModEnabled('sghr') || empty($user->id) || !empty($user->socid) || (!$user->admin && !$user->hasRight('sghr', 'rec', 'read'))) accessforbidden();
+dol_include_once('/sghr/lib/sghr.lib.php');
+dol_include_once('/sghr/recruitment/lib/recrutement.lib.php');
+// Adding a candidature, editing one and moving a card to another stage are writes: write right only
+$canWrite = ($user->admin || $user->hasRight('sghr', 'rec', 'write'));
 
 dol_include_once('/sghr/recruitment/class/JobPosition.class.php');
 dol_include_once('/sghr/recruitment/class/Candidate.class.php');
 dol_include_once('/sghr/recruitment/class/Tag.class.php');
 dol_include_once('/sghr/recruitment/class/CandidateStage.class.php');
-dol_include_once('/sghr/recruitment/lib/recrutement.lib.php');
 dol_include_once('/core/class/html.form.class.php');
 
-  	// print '<link rel="stylesheet" href="https://www.riccardotartaglia.it/jkanban/dist/jkanban.min.css" />';
-   
-    print '<script src="https://ajax.googleapis.com/ajax/libs/jquery/1.11.1/jquery.min.js"></script>';
-    print '<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/spectrum/1.8.0/spectrum.min.css" />';
-    print '<script src="https://cdnjs.cloudflare.com/ajax/libs/spectrum/1.8.0/spectrum.min.js"></script>';
-   
-    
+// No remote script or stylesheet: the page only relies on what llxHeader() loads (jQuery, jQuery UI) and on the
+// Nestable plugin inlined at the bottom of this file. The former CDN tags (jQuery 1.11.1, spectrum) were removed:
+// jQuery 1.11.1 was reloaded over the jQuery of Dolibarr and spectrum had no caller left.
 
 $langs->load('recruitment@sghr');
+$langs->load('sghr@sghr');    // "Candidate" and "Add" are translated in the module lang file, not in recruitment.lang
 
 $modname = $langs->trans("Candidate");
 
@@ -32,12 +34,12 @@ $Tag = new Tag($db);
 $etapes = new CandidateStage($db);
 $poste = new JobPosition($db);
 
-$id_poste=GETPOST('id_poste');
+$id_poste = (int) GETPOST('id_poste', 'int');
 
 $morejs  = array();
 llxHeader(array(), $modname,'','','','',$morejs,0,0);
 
-print_fiche_titre($modname);
+print load_fiche_titre($modname);
 // $head = recrutementAdminPrepareHead($id);
 
 // dol_fiche_head(
@@ -52,94 +54,119 @@ print_fiche_titre($modname);
 // 	print '<a href="card.php?action=add" class="butAction" >'.$langs->trans("Add").'</a>';
 // print '</div>';
 
-$filter='';
-if($id_poste){
-	$filter=' and poste = '.$id_poste;
-}
-$Candidate->fetchAll('','',0,0,$filter);
-$nb=count($Candidate->rows);
-
+// One query per list (candidatures, stages, tags), each limited to the current entity by its fetchAll():
+// the loops below only read the arrays built here
+$Candidate->fetchAll('', '', 0, 0, $id_poste > 0 ? ' AND poste = '.$id_poste : '');
 $etapes->fetchAll();
-$nb_etap = count($etapes->rows);
+$Tag->fetchAll();
+
+// A stage or tag colour goes into a style attribute only when it is a plain "#rgb" / "#rrggbb" value (returned as "#rrggbb")
+$kanbanColor = function ($value) {
+    $color = recrutement_css_color($value);
+    if (strlen($color) === 4) $color = '#'.$color[1].$color[1].$color[2].$color[2].$color[3].$color[3];
+    return $color;
+};
+
+$tagRows = array();
+foreach ($Tag->rows as $tagRow) {
+    $tagRows[(int) $tagRow->rowid] = $tagRow;
+}
+$candidatsByEtape = array();
+$tagsByCandidat = array();
+foreach ($Candidate->rows as $candidat) {
+    $candidatsByEtape[(int) $candidat->etape][] = $candidat;
+    // Tags of a candidature: a comma separated list of tag ids (older records keep a JSON list), unknown ids are skipped
+    $tagIds = json_decode((string) $candidat->Tag, true);
+    if (!is_array($tagIds)) $tagIds = explode(',', (string) $candidat->Tag);
+    foreach ($tagIds as $tagId) {
+        $tagId = (int) $tagId;
+        if ($tagId > 0 && isset($tagRows[$tagId])) $tagsByCandidat[(int) $candidat->rowid][] = $tagRows[$tagId];
+    }
+}
 
 print '<div style="float: left; margin-bottom: 8px; width:100%;">';
   print '<div >';
-    print '<a class="icon_list" data-type="list" onclick="cl();" > <img  src="'.dol_buildpath('/sghr/recruitment/img/list.png',2).'" style="height:30px" id="list" ></a>';
-    print '<a class="icon_list" data-type="grid"> <img src="'.dol_buildpath('/sghr/recruitment/img/grip.png',2).'" style="height:30px" id="grid" ></a> ';
-  print '<a href="card.php?action=add" class="butAction" style="float:right;">'.$langs->trans("Add").'</a>';
+    print '<a class="icon_list" data-type="list"> <img  src="'.dol_escape_htmltag(dol_buildpath('/sghr/recruitment/img/list.png',2)).'" style="height:30px" id="list" ></a>';
+    print '<a class="icon_list" data-type="grid"> <img src="'.dol_escape_htmltag(dol_buildpath('/sghr/recruitment/img/grip.png',2)).'" style="height:30px" id="grid" ></a> ';
+  if ($canWrite) {
+    // Adding a candidature is a write (card.php checks the write right again)
+    print '<a href="card.php?action=add" class="butAction" style="float:right;">'.dol_escape_htmltag($langs->trans("Add")).'</a>';
+  }
   print '</div>';
 print '</div>';
 
-// <!-- Simple MDL Progress Bar -->
-// print '<div id="p1" class="mdl-progress mdl-js-progress"></div>';
-?>
-<script>
-  document.querySelector('#p1').addEventListener('mdl-componentupgraded', function() {
-    this.MaterialProgress.setProgress(44);
-  });
-</script>
-<?php
-
 print '<div class="dd">';
-    $etapes->fetchAll();
-    $nb=count($etapes->rows);
-    for ($i=0; $i < $nb; $i++) { 
+foreach ($etapes->rows as $etape) {
 
-        $etape=$etapes->rows[$i];
-        $Candidate->fetchAll('','',0,0,'AND etape ='.$etape->rowid);
-        $nb_c=count($Candidate->rows);
-            print '<ol class="kanban To-do" id="'.$etape->rowid.'">';
+    $etapeId = (int) $etape->rowid;
+    $candidats = isset($candidatsByEtape[$etapeId]) ? $candidatsByEtape[$etapeId] : array();
+    $nb_c = count($candidats);
+    // Same fallback as candidature.php when the stage carries no valid colour
+    $etapeColor = $kanbanColor(isset($etape->color) ? $etape->color : '');
+    if ($etapeColor === '') $etapeColor = '#808080';
+            print '<ol class="kanban To-do" id="'.$etapeId.'">';
                 print '<div class="kanban__title">';
-                    print '<h2>'. $etape->label.' <span style="float:right">'.$nb_c.'</span></h2>';
+                    print '<h2>'.dol_escape_htmltag((string) $etape->label).' <span style="float:right">'.$nb_c.'</span></h2>';
                     print '<span align="right"></span>';
                 print '</div>';
 
                 if($nb_c>0){
-                    for ($j=0; $j < $nb_c; $j++) { 
-                        $item=$Candidate->rows[$j];
-                        print '<li class="dd-item " id="'.$item->rowid.'" data-id="3" style="border-left:5px solid '.$etape->color.'">';
+                    foreach ($candidats as $item) {
+                        $candidatId = (int) $item->rowid;
+                        print '<li class="dd-item " id="'.$candidatId.'" data-id="3" style="border-left:5px solid '.$etapeColor.'">';
                             print '<span class="title " >';
                                 print '<span style="width:90% !important; float:right;">';
-                                print $item->nom;
+                                print dol_escape_htmltag((string) $item->nom);
                                 print '</span>';
-                                print '<span style="width:10% !important; float:right;">';
-                                    print '<a href="./card.php?id='.$item->id.'&action=edit" align="right">';
-                                        print '<img align="right" src="'.DOL_MAIN_URL_ROOT.'/theme/md/img/edit.png">';
-                                    print '</a>';
-                                print '</span>';
+                                if ($canWrite) {
+                                    // Editing a candidature is a write (card.php checks the write right again)
+                                    print '<span style="width:10% !important; float:right;">';
+                                        print '<a href="./card.php?id='.$candidatId.'&amp;action=edit" align="right">';
+                                            print '<img align="right" src="'.dol_escape_htmltag(DOL_MAIN_URL_ROOT.'/theme/md/img/edit.png').'">';
+                                        print '</a>';
+                                    print '</span>';
+                                }
                             print '</span>';
                         print '<div class="dd-handle">';
                               print '<br>';
                             print '<div class="text" >';
-                                print '<div style=padding-bottom:5px;>'.$item->sujet.'</div>';
-                                print '<div style=padding-bottom:5px;>'.$item->email.'</div>';
-                                print '<div style=padding-bottom:5px;>'.$item->tel.'</div>';
+                                print '<div style=padding-bottom:5px;>'.dol_escape_htmltag((string) $item->sujet).'</div>';
+                                print '<div style=padding-bottom:5px;>'.dol_escape_htmltag((string) $item->email).'</div>';
+                                print '<div style=padding-bottom:5px;>'.dol_escape_htmltag((string) $item->tel).'</div>';
                             print '</div>';
 
                             print '<div>';
-                                $etiquette=json_decode($item->Tag);
-                                foreach ($etiquette as $key => $value) {
-                                    $Tag->fetch($value);
-                                    print '<span style="color:'.$Tag->color.';font-size:50px;line-height: 0px;">.</span><span style="font-size:14px;">'.$Tag->label.'</span>&nbsp;';
+                                // Tags were all loaded above: this loop only reads memory
+                                if (isset($tagsByCandidat[$candidatId])) {
+                                    foreach ($tagsByCandidat[$candidatId] as $tagRow) {
+                                        $tagStyle = 'font-size:50px;line-height: 0px;';
+                                        $tagColor = $kanbanColor(isset($tagRow->color) ? $tagRow->color : '');
+                                        if ($tagColor !== '') $tagStyle = 'color:'.$tagColor.';'.$tagStyle;
+                                        print '<span style="'.$tagStyle.'">.</span><span style="font-size:14px;">'.dol_escape_htmltag((string) $tagRow->label).'</span>&nbsp;';
+                                    }
                                 }
                             print '</div>';
                             // print $item->appreciation;
                             print '<div class="actions">';
                                 print '<div class="rating">';
-                                    $rating ='<input type="radio" id="star3_'.$item->rowid.'" name="appreciation" class="appreciation" value="3" /><label for="star3_'.$item->rowid.'"></label>';
-                                    $rating.='<input type="radio" id="star2_'.$item->rowid.'" name="appreciation" class="appreciation" value="2" /><label for="star2_'.$item->rowid.'"></label>';
-                                    $rating.='<input type="radio" id="star1_'.$item->rowid.'" name="appreciation" class="appreciation" value="1" /><label for="star1_'.$item->rowid.'"></label>';
+                                    $appreciation = (int) $item->appreciation;
+                                    $rating ='<input type="radio" id="star3_'.$candidatId.'" name="appreciation" class="appreciation" value="3" /><label for="star3_'.$candidatId.'"></label>';
+                                    $rating.='<input type="radio" id="star2_'.$candidatId.'" name="appreciation" class="appreciation" value="2" /><label for="star2_'.$candidatId.'"></label>';
+                                    $rating.='<input type="radio" id="star1_'.$candidatId.'" name="appreciation" class="appreciation" value="1" /><label for="star1_'.$candidatId.'"></label>';
 
-                                    $rating = str_replace('value="'.$item->appreciation.'"', 'value="'.$item->appreciation.'" checked', $rating);
+                                    // Only a value of the scale (1 to 3) can preselect a star
+                                    if ($appreciation > 0 && $appreciation < 4) {
+                                        $rating = str_replace('value="'.$appreciation.'"', 'value="'.$appreciation.'" checked', $rating);
+                                    }
                                     print $rating;
-                                print '</div>'; 
+                                print '</div>';
                             print '</div>';
-                        
+
                         print '</li>';
                     }
                 }
             print '</ol>';
-    }
+}
 
     // print '<ol class="kanban To-do">';
     //     print '<div class="kanban__title">';
@@ -632,13 +659,13 @@ print '</div>';
         if($type == 'list'){
           $('#grid').css('background-color','white');
           $('#list').css('background-color','rgba(0, 0, 0, 0.15)');
-          window.location.href="<?php echo dol_buildpath('/sghr/recruitment/candidates/index.php',2);?>";
+          window.location.href="<?php echo dol_escape_js(dol_buildpath('/sghr/recruitment/candidates/index.php',2));?>";
          
         }
         if($type == 'grid'){
           $('#list').css('background-color','white');
           $('#grid').css('background-color','rgba(0, 0, 0, 0.15)');
-              window.location.href="<?php echo dol_buildpath('/sghr/recruitment/candidates/candidature.php',2);?>";
+              window.location.href="<?php echo dol_escape_js(dol_buildpath('/sghr/recruitment/candidates/candidature.php',2));?>";
           $('.board').show();
           $('.list').hide();
         }
@@ -1117,13 +1144,19 @@ print '</div>';
                         if(!$id_etat){
                             $id_etat = this.pointEl.parent().attr('id');
                         }
-                        $.ajax({
-                          data:{'id_candidat':$id_debut,'id_etat':$id_etat},
-                          url:"<?php echo dol_buildpath('/sghr/recruitment/candidates/info_contact.php?action_=change_etat',2) ?>",
+                        $id_etat = parseInt($id_etat, 10);
+                        $id_debut = parseInt($id_debut, 10);
+                        // Without two positive ids nothing is sent: the endpoint would otherwise store the stage 0
+                        if ($id_etat > 0 && $id_debut > 0) $.ajax({
+                          data:{token:'<?php echo dol_escape_js(currentToken()); ?>','id_candidat':$id_debut,'id_etat':$id_etat},
+                          url:"<?php echo dol_escape_js(dol_buildpath('/sghr/recruitment/candidates/info_contact.php?action_=change_etat',2)); ?>",
                           type:'POST',
                           dataType: "json",
                           success:function($data){
-                              parent.children('#'+$data['id_candidat']).css('border-left','5px solid '+$data['color']);
+                              // The colour comes back from the server: it is applied only when it is a plain "#rrggbb" value
+                              if ($data && !$data.error && /^#[0-9a-fA-F]{6}$/.test(String($data.color))) {
+                                  parent.children('#'+$id_debut).css('border-left','5px solid '+$data.color);
+                              }
                           }
                         });
 
@@ -1159,7 +1192,10 @@ print '</div>';
 
         })(window.jQuery || window.Zepto, window, document);
         /*my scripts*/
-        $('.dd').nestable('serialize');
+<?php if ($canWrite) { ?>
+        // Drag and drop moves a card to another stage (a write through info_contact.php): readers get no drag and drop
+        if ($('.dd').length) { $('.dd').nestable('serialize'); }
+<?php } ?>
         $('.viewlist').on('click', function() {
             $('ol.kanban').addClass('list')
             $('ol.list').removeClass('kanban')

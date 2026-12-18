@@ -1,7 +1,5 @@
 <?php 
 
-if (!defined('NOTOKENRENEWAL'))  define('NOTOKENRENEWAL', 1);
-if (!defined('NOCSRFCHECK'))     define('NOCSRFCHECK', 1);
 
 $res=0;
 if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main.inc.php"); // sghr subdir depth
@@ -9,6 +7,7 @@ if (! $res && file_exists("../../../../main.inc.php")) $res=@include("../../../.
 if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../../../../main.inc.php"); // sghr deeper
 if (! $res && file_exists("../../main.inc.php")) $res=@include("../../main.inc.php");       // For root directory
 if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main.inc.php"); // For "custom" 
+if (! $res) { die('Include of main fails'); }
 
 require_once DOL_DOCUMENT_ROOT.'/core/lib/images.lib.php';
 require_once DOL_DOCUMENT_ROOT.'/core/lib/files.lib.php';
@@ -33,9 +32,11 @@ $form        = new Form($db);
 
 // Get parameters
 $request_method = $_SERVER['REQUEST_METHOD'];
-$action         = GETPOST('action', 'alpha');
-$page           = GETPOST('page');
-$id             = (int) ( (!empty($_GET['id'])) ? $_GET['id'] : GETPOST('id') ) ;
+$action         = GETPOST('action', 'aZ09');
+// Entry gate: module enabled, internal user, recruitment read right
+if (!isModEnabled('sghr') || (empty($user->id) || $user->socid > 0) || (!$user->admin && !$user->hasRight('sghr', 'rec', 'read'))) accessforbidden();
+$page           = (int) GETPOST('page', 'int');
+$id             = (int) GETPOST('id', 'int');
 
 
 if(!empty($id)){
@@ -51,6 +52,31 @@ if(!empty($id)){
 $error  = false;
 if (!$user->rights->sghr->rec->read) {
     accessforbidden();
+}
+
+// Security hardening: write/delete actions need their own right and a valid CSRF token, never the READ right alone.
+$sghr_write_action = strtolower((string) GETPOST('action', 'aZ09'));
+if ($sghr_write_action === '' && isset($action) && is_string($action)) $sghr_write_action = strtolower(trim($action));
+$sghr_is_post = (isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] === 'POST');
+dol_include_once('/sghr/lib/sghr.lib.php');
+if (in_array($sghr_write_action, array('add', 'edit', 'create', 'update'), true) && !$user->admin && !sghr_user_has_right($user, 'rec->write')) accessforbidden();
+if (in_array($sghr_write_action, array('delete', 'confirm_delete', 'confirm_deconstruction', 'confirm_rebut'), true) && !$user->admin && !sghr_user_has_right($user, 'rec->delete')) accessforbidden();
+// Any POST request (create, update, upload, delete confirmation) must carry a valid CSRF token: the action is skipped and the page stays usable
+if ($sghr_is_post && !verifyToken(GETPOST('token', 'aZ09'))) {
+	recrutement_csrf_fail();
+	$action = '';
+	$sghr_write_action = '';
+}
+
+// Action download: stream a stored CV file (the core document.php link is dead: modulepart "recrutement" is not registered by the sghr module)
+if ($sghr_write_action === 'download') {
+	$cvdl = new cv_recrutement($db);
+	$cvdl_loaded = ($id > 0 && $cvdl->fetch($id) > 0) ? 1 : 0;
+	if ($cvdl_loaded && recrutement_cv_output($cvdl, (int) GETPOST('inline', 'int'))) exit;
+	$langs->load('errors');
+	setEventMessages($langs->trans('ErrorRecordNotFound'), null, 'errors');
+	header('Location: '.($cvdl_loaded ? './card.php?id='.(int) $cvdl->rowid : './index.php'));
+	exit;
 }
 
 if(in_array($action, ["add","edit"])) {
@@ -74,27 +100,27 @@ if ($action == 'update' && $request_method === 'POST') {
     require_once 'z-actions/edit.php';
 }
 
-// If delete of request
-if ($action == 'confirm_delete' && GETPOST('confirm') == 'yes' ) {
+// Delete confirmations are only accepted on POST (the confirmation form carries the CSRF token)
+if ($action == 'confirm_delete' && $request_method === 'POST' && GETPOST('confirm', 'aZ09') == 'yes' ) {
     require_once 'z-actions/show.php';
 }
 
-if ($action == 'confirm_deconstruction' && GETPOST('confirm') == 'yes' ) {
+if ($action == 'confirm_deconstruction' && $request_method === 'POST' && GETPOST('confirm', 'aZ09') == 'yes' ) {
     require_once 'z-actions/edit.php';
 }
 
-if ($action == 'confirm_rebut' && GETPOST('confirm') == 'yes' ) {
+if ($action == 'confirm_rebut' && $request_method === 'POST' && GETPOST('confirm', 'aZ09') == 'yes' ) {
     require_once 'z-actions/edit.php';
 }
 
-$action_export=GETPOST('action_export');
-$id_cv=GETPOST('id_cv');
-$candidature_id=GETPOST('candidature');
+$action_export=GETPOST('action_export', 'aZ09');
+$id_cv = (int) GETPOST('id_cv', 'int');
+$candidature_id = (int) GETPOST('candidature', 'int');
 // echo $candidature_id;
 
 $morejs  = array();
 llxHeader(array(), $modname,'','','','',$morejs,0,0);
-print_fiche_titre($modname);
+print load_fiche_titre($modname);
 
 $cv->fetch($id);
 if($cv->poste){
@@ -104,7 +130,7 @@ if($cv->poste){
 }
 $head = menu_candidature($candidature_id);
 // if($action != 'add'){
-    dol_fiche_head(
+    print dol_get_fiche_head(
         $head,
         'cv',
         '', 
@@ -253,7 +279,7 @@ $head = menu_candidature($candidature_id);
         $('#fk_user').select2();
         $('#add_composant').click(function(){
             $id=$('#composantes tr').length+1;
-            $('#composantes').append('<tr> <td><select name="composantes_new['+$id+'][product]" class="select_product"><?php echo $recrutement->select_product() ?></select></td> <td align="center"><input type="number" name="composantes_new['+$id+'][quantite]" class="quantite" value="" min="0"  autocomplete="off"/></td> <td align="center"><img src="<?php echo DOL_MAIN_URL_ROOT.'/theme/md/img/delete.png' ?>" class="delete_projet" onclick="delete_tr(this);"></td> </tr>');
+            $('#composantes').append('<tr> <td><select name="composantes_new['+$id+'][product]" class="select_product"><?php /* legacy dead snippet: the referenced object does not exist in this page */ ?></select></td> <td align="center"><input type="number" name="composantes_new['+$id+'][quantite]" class="quantite" value="" min="0"  autocomplete="off"/></td> <td align="center"><img src="<?php echo DOL_MAIN_URL_ROOT.'/theme/md/img/delete.png' ?>" class="delete_projet" onclick="delete_tr(this);"></td> </tr>');
             $('.select_product').select2();
             $('.select2').css('width','100%');
             $('.quantite').css('width','30%');
@@ -261,45 +287,8 @@ $head = menu_candidature($candidature_id);
         $('.select_product').select2();
         $('.select2').css('width','100%');
         // $('.quantite').css('width','30%');
-        $('#valider').click(function(){
-            $id=$('#valider').data('id');
-            $.ajax({
-                data:{'id_':$id,},
-                url:"<?php echo dol_buildpath('/sghr/recruitment/verifierdisponibilite.php?action=valider',2) ?>",
-                type:'POST',
-                dataType: 'json',
-                success:function(data){
-                    console.log(data);
-                    if(data['msg'] == ''){
-                        $('#valider').hide();
-                        $('.verification').html('<a id="produire" data-id="'+$id+'" > <?php echo $langs->trans('produire') ?></a> ');
-                        location.reload();
-                    }else{
-                        location.reload();
-                    }
-                }
-                
-
-            });
-        });
-        $('#produire').click(function(){
-            $id=$('#produire').data('id');
-            $id_entrepot=$('#fk_entrepot').val();
-            $.ajax({
-                data:{'id_':$id,'id_entrepot':$id_entrepot},
-                url:"<?php echo dol_buildpath('/sghr/recruitment/verifierdisponibilite.php?action=produire',2) ?>",
-                type:'POST',
-                success:function($data){
-                    if($data==''){
-                        $('#valider').hide();
-                        $('.verification').html('<a id="produire" data-id="'+$id+'" > <?php echo $langs->trans('produire') ?></a> ');
-                        location.reload();
-                    }
-                }
-
-            });
-        });
-
+        // Handlers calling recruitment/verifierdisponibilite.php were removed: that file does not exist and their
+        // targets (#valider, #produire, .verification, #fk_entrepot) are rendered by no view of this page
 
         $('.lightbox_trigger').click(function(e) {
             e.preventDefault();

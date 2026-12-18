@@ -3,6 +3,7 @@ require_once DOL_DOCUMENT_ROOT . '/core/class/commonobject.class.php';
 require_once DOL_DOCUMENT_ROOT.'/product/class/product.class.php';
 require_once DOL_DOCUMENT_ROOT .'/product/stock/class/mouvementstock.class.php';
  
+dol_include_once('/sghr/recruitment/lib/recrutement.lib.php');
 dol_include_once('/sghr/recruitment/class/Department.class.php');
 
 class JobPosition extends Commonobject{ 
@@ -28,15 +29,28 @@ class JobPosition extends Commonobject{
 		return 1;
     }
 
-	public function create($echo_sql=0,$insert)
+	public function create($echo_sql = 0, $insert = null)
 	{
 
 		$sql  = "INSERT INTO " . MAIN_DB_PREFIX .get_class($this)." ( ";
 
+		if (!is_array($insert)) {
+			$this->errors[] = 'No data to insert';
+			return 0;
+		}
+		$sql_column = $sql_value = '';
 		foreach ($insert as $column => $value) {
-			$alias = (is_numeric($value)) ? "" : "'";
+			// Column names are validated and values escaped here: callers only pass request values, never SQL
+			if (!preg_match('/^[A-Za-z0-9_]+$/', (string) $column)) {
+				$this->errors[] = 'Invalid column name '.$column;
+				continue;
+			}
 			$sql_column .= " , `".$column."`";
-			$sql_value .= " , ".$alias.$value.$alias;
+			$sql_value .= " , ".recrutement_sql_value($value);
+		}
+		if ($sql_column === '') {
+			$this->errors[] = 'No valid column to insert';
+			return 0;
 		}
 
 		$sql .= substr($sql_column, 2)." ) VALUES ( ".substr($sql_value, 2)." )";
@@ -45,31 +59,39 @@ class JobPosition extends Commonobject{
 		if (!$resql) {
 			$this->db->rollback();
 			$this->errors[] = 'Error '.get_class($this).' '. $this->db->lasterror();
-			print_r($this->errors);die();
+			dol_syslog(__METHOD__.' '.$this->db->lasterror(), LOG_ERR);
 
 			return 0;
 		} 
 		// return $this->db->db->insert_id;
-		return $this->db->last_insert_id(MAIN_DB_PREFIX.'postes');
+		return $this->db->last_insert_id(MAIN_DB_PREFIX.get_class($this));
 	}
 
 	public function update($id, array $data,$echo_sql=0)
 	{
+		global $conf;
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
+		$id = (int) $id;
 		if (!$id || $id <= 0)
 			return false;
 
         $sql = 'UPDATE ' . MAIN_DB_PREFIX .get_class($this). ' SET ';
 
+        $set = '';
         if (count($data) && is_array($data))
             foreach ($data as $key => $val) {
-                $val = is_numeric($val) ? $val : '"'. $val .'"';
-                $sql .= '`'. $key. '` = '. $val .',';
+				if (!preg_match('/^[A-Za-z0-9_]+$/', (string) $key)) {
+					$this->errors[] = 'Invalid column name '.$key;
+					continue;
+				}
+                $set .= '`'. $key. '` = '.recrutement_sql_value($val).',';
             }
-
-        $sql  = substr($sql, 0, -1);
+        if ($set === '') return false;
+        $sql .= substr($set, 0, -1);
         $sql .= ' WHERE rowid = ' . $id;
+        // Same entity predicate as fetch(): a row of another entity must never be updated
+        $sql .= ' AND entity = '.(int) $conf->entity;
         // die($sql);
 
         $resql = $this->db->query($sql);
@@ -77,18 +99,20 @@ class JobPosition extends Commonobject{
 		if (!$resql) {
 			$this->db->rollback();
 			$this->errors[] = 'Error '.get_class($this).' : '. $this->db->lasterror();
-			print_r($this->errors);die();
-			
+			dol_syslog(__METHOD__.' '.$this->db->lasterror(), LOG_ERR);
+
 			return -1;
-		} 
+		}
 		return 1;
 	}
 
 	public function delete($echo_sql=0)
 	{
+		global $conf;
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
-		$sql 	= 'DELETE FROM ' . MAIN_DB_PREFIX .get_class($this).' WHERE rowid = ' . $this->rowid;
+		$sql 	= 'DELETE FROM ' . MAIN_DB_PREFIX .get_class($this).' WHERE rowid = ' . (int) $this->rowid;
+		$sql .= ' AND entity = '.(int) $conf->entity;    // same entity predicate as fetch()
 		$resql 	= $this->db->query($sql);
 		
 		if (!$resql) {
@@ -107,7 +131,7 @@ class JobPosition extends Commonobject{
 		dol_syslog(__METHOD__, LOG_DEBUG);
 		$sql = "SELECT * FROM ";
 		$sql .= MAIN_DB_PREFIX .get_class($this);
-		$sql .= ' WHERE entity='.$conf->entity;
+		$sql .= ' WHERE entity='.(int) $conf->entity;
 
 		if (!empty($filter)) {
 			$sql .= " ".$filter;
@@ -118,10 +142,12 @@ class JobPosition extends Commonobject{
 		}
 
 		if (!empty($limit)) {
+			$limit = (int) $limit;
+			$offset = (int) $offset;
 			if($offset==1)
 				$sql .= " limit ".$limit;
 			else
-				$sql .= " limit ".$offset.",".$limit;				
+				$sql .= " limit ".$offset.",".$limit;
 		}
 
 		$this->rows = array();
@@ -166,8 +192,8 @@ class JobPosition extends Commonobject{
 		global $conf;
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
-		$sql = 'SELECT * FROM ' . MAIN_DB_PREFIX .get_class($this). ' WHERE rowid = ' . $id;
-		$sql .= ' AND entity='.$conf->entity;
+		$sql = 'SELECT * FROM ' . MAIN_DB_PREFIX .get_class($this). ' WHERE rowid = ' . (int) $id;
+		$sql .= ' AND entity='.(int) $conf->entity;
 		$resql = $this->db->query($sql);
 		if ($resql) {
 			$numrows = $this->db->num_rows($resql);
@@ -211,12 +237,16 @@ class JobPosition extends Commonobject{
 	    $moreforfilter = '';
 	    $nodatarole = '';
 	    $id = (!empty($id)) ? $id : $name;
+	    $val = ($val === 'rowid') ? 'rowid' : preg_replace('/[^a-zA-Z0-9_]/', '', $val);
+	    $opt = preg_replace('/[^a-zA-Z0-9_, ]/', '', $opt);
+	    $name = preg_replace('/[^a-zA-Z0-9_]/', '', $name);
+	    $attr = preg_replace('/[<>]/', '', $attr);
 
-	    $moreforfilter.='<select width="100%" '.$attr.' class="flat" id="select_'.$id.'" name="'.$name.'">';
+	    $moreforfilter.='<select width="100%" '.$attr.' class="flat" id="select_'.dol_escape_htmltag($id).'" name="'.$name.'">';
 	    if ($showempty) $moreforfilter.='<option value="0">&nbsp;</option>';
 
     	$sql = "SELECT ".$val.",".$opt." FROM ".MAIN_DB_PREFIX.get_class($this);
-		$sql .= ' WHERE entity='.$conf->entity;
+		$sql .= ' WHERE entity='.(int) $conf->entity;
 
 		//echo $sql."<br>";
     	$resql = $this->db->query($sql);
@@ -225,9 +255,9 @@ class JobPosition extends Commonobject{
 			$num = $this->db->num_rows($resql);
 
 			while ($obj = $this->db->fetch_object($resql)) {
-				$moreforfilter.='<option value="'.$obj->$val.'"';
+				$moreforfilter.='<option value="'.(int) $obj->$val.'"';
 	            if ($obj->$val == $selected) $moreforfilter.=' selected';
-	            $moreforfilter.='>'.$obj->$opt.'</option>';
+	            $moreforfilter.='>'.dol_escape_htmltag($obj->$opt).'</option>';
 			}
 			$this->db->free($resql);
 		}
@@ -244,7 +274,7 @@ class JobPosition extends Commonobject{
 
         $result='';
         $label='';
-        $url = dol_buildpath('/sghr/recruitment/card.php?id='.$this->id,2);
+        $url = dol_buildpath('/sghr/recruitment/card.php?id='.(int) $this->id,2);
 
         // if ($user->rights->propal->lire){}
 
@@ -258,16 +288,16 @@ class JobPosition extends Commonobject{
         $linkend = "";
         $result = "";
         if(!empty($this->label)){
-        	$ref=$this->label;
+        	$ref=dol_escape_htmltag($this->label);
         }else
-        	$ref=$this->rowid;
+        	$ref=(int) $this->rowid;
         if ($ref) {
             $linkstart = '<a href="'.$url.'"';
             $linkstart.=$linkclose.'>';
             $linkend='</a>';
 
             $result .= $linkstart;
-            if ($withpicto) 
+            if ($withpicto)
                 $result.= '<img height="16" src="'.dol_buildpath('/sghr/recruitment/img/object_recrutement.png',2).'" >&nbsp;';
             if ($withpicto != 2) $result.= $ref;
         }
@@ -281,7 +311,7 @@ class JobPosition extends Commonobject{
     	global $conf;
         $tot = 0;
         $sql = "SELECT COUNT(rowid) as tot FROM ".MAIN_DB_PREFIX.get_class($this);
-		$sql .= ' WHERE entity='.$conf->entity;
+		$sql .= ' WHERE entity='.(int) $conf->entity;
 
         $resql = $this->db->query($sql);
 
@@ -309,8 +339,10 @@ class JobPosition extends Commonobject{
     public function getYears($debut="debut")
     {
     	global $conf;
+    	$debut = preg_replace('/[^a-z0-9_]/', '', $debut);
+    	if (!preg_match('/^[a-z0-9_]+$/', $debut)) $debut = 'debut';
         $sql = 'SELECT YEAR('.$debut.') as years FROM ' . MAIN_DB_PREFIX.get_class($this);
-		$sql .= ' WHERE entity='.$conf->entity;
+		$sql .= ' WHERE entity='.(int) $conf->entity;
 
         $resql = $this->db->query($sql);
         $years = array();
@@ -328,8 +360,9 @@ class JobPosition extends Commonobject{
     public function getmonth($year)
     {
     	global $conf;
+    	$year = (int) $year;
         $sql = 'SELECT MONTH(debut) as years FROM ' . MAIN_DB_PREFIX.get_class($this).' WHERE YEAR(debut) = '.$year;
-		$sql .= ' AND entity='.$conf->entity;
+		$sql .= ' AND entity='.(int) $conf->entity;
 
         $resql  = $this->db->query($sql);
         $years = array();
@@ -350,28 +383,29 @@ class JobPosition extends Commonobject{
 	    $moreforfilter = '';
 	    $nodatarole = '';
 	    $id = (!empty($id)) ? $id : $name;
+	    $val = ($val === 'rowid') ? 'rowid' : preg_replace('/[^a-zA-Z0-9_]/', '', $val);
 	    $objet = "label";
-	    $moreforfilter.='<select class="flat" id="'.$id.'" name="'.$name.'" '.$nodatarole.'>';
+	    $moreforfilter.='<select class="flat" id="'.dol_escape_htmltag($id).'" name="'.dol_escape_htmltag($name).'" '.$nodatarole.'>';
 	    if ($showempty) $moreforfilter.='<option value="0">&nbsp;</option>';
 
     	$sql= "SELECT * FROM ".MAIN_DB_PREFIX."user";
-		$sql .= ' WHERE entity='.$conf->entity.' OR entity=0 OR entity IS NULL';
+		$sql .= ' WHERE entity IN ('.getEntity('user').')';
 
     	$resql = $this->db->query($sql);
 		if ($resql) {
 			$num = $this->db->num_rows($resql);
-			
+
 			while ($obj = $this->db->fetch_object($resql)) {
-				$moreforfilter.='<option value="'.$obj->$val.'" data-ref="'.$obj->$opt.'"';
+				$moreforfilter.='<option value="'.(int) $obj->$val.'"';
 	            if ($obj->$val == $selected) $moreforfilter.=' selected';
-	            $moreforfilter.='>'.$obj->lastname.' '.$obj->firstname.'</option>';
+	            $moreforfilter.='>'.dol_escape_htmltag($obj->lastname).' '.dol_escape_htmltag($obj->firstname).'</option>';
 			}
 			$this->db->free($resql);
 		}
 
 	    $moreforfilter.='</select>';
-	    $moreforfilter.='<style> >#'.$name.'{ width: 100% !important;}</style>';
-	    $moreforfilter.='<script>$(function(){$("#'.$name.'").select2();})</script>';
+	    $moreforfilter.='<style> >#'.dol_escape_htmltag($name).'{ width: 100% !important;}</style>';
+	    $moreforfilter.='<script>$(function(){$("#'.dol_escape_htmltag($name).'").select2();})</script>';
 	    return $moreforfilter;
 	}
 
@@ -385,15 +419,16 @@ class JobPosition extends Commonobject{
 	    $select.='<option value="0">&nbsp;</option>';
 		global $conf;
     	$sql = "SELECT rowid ,ref,entity,label FROM ".MAIN_DB_PREFIX."product WHERE fk_product_type = 0";
+    	$sql .= ' AND entity IN ('.getEntity('product').')';
 		//echo $sql."<br>";
     	$resql = $this->db->query($sql);
-    	$select.='<option value="0"></option>'; 
+    	$select.='<option value="0"></option>';
 		if ($resql) {
 			$num = $this->db->num_rows($resql);
 			while ($obj = $this->db->fetch_object($resql)) {
-				$select.='<option value="'.$obj->rowid.'"';
+				$select.='<option value="'.(int) $obj->rowid.'"';
 	            if ($obj->rowid == $selected) $select.='selected';
-	            $select.='>'.$obj->label.'</option>';
+	            $select.='>'.dol_escape_htmltag($obj->label).'</option>';
 			}
 			$this->db->free($resql);
 		}
@@ -414,38 +449,38 @@ class JobPosition extends Commonobject{
 		$JobPosition = $this->fetchAll();
 
 		$nb=count($this->rows);
-		$select = '<select required class="flat" id="select_'.$id.'" name="'.$name.'" >';
+		$select = '<select required class="flat" id="select_'.dol_escape_htmltag($id).'" name="'.dol_escape_htmltag($name).'" >';
 	    	$select.='<option value="0">&nbsp;</option>';
 			for ($i=0; $i < $nb; $i++) { 
 				$item=$this->rows[$i];
-				$select.='<option value="'.$item->rowid.'"';
+				$select.='<option value="'.(int) $item->rowid.'"';
 	            if ($item->rowid == $selected) $select.='selected';
-	            $select.='>'.$item->label.'</option>';
+	            $select.='>'.dol_escape_htmltag($item->label).'</option>';
 			}
     	
 		$select.='</select>';
-		$select.='<script>$(function(){$("#select_'.$id.'").select2()})</script>';
+		$select.='<script>$(function(){$("#select_'.dol_escape_htmltag($id).'").select2()})</script>';
 	    return $select;
 	}
 	
-	public function select_departement($selected='',$name)
+	public function select_departement($selected='', $name = '')
 	{
 		global $conf;
 		$id = (!empty($id)) ? $id : $name;
 		$Department = new departements($this->db);
 		$Department->fetchAll();
 		$nb=count($Department->rows);
-		$select = '<select class="flat" id="select_'.$id.'" name="'.$name.'" >';
+		$select = '<select class="flat" id="select_'.dol_escape_htmltag($id).'" name="'.dol_escape_htmltag($name).'" >';
 	    	$select.='<option value="0">&nbsp;</option>';
 			for ($i=0; $i < $nb; $i++) { 
 				$item=$Department->rows[$i];
-				$select.='<option value="'.$item->rowid.'"';
+				$select.='<option value="'.(int) $item->rowid.'"';
 	            if ($item->rowid == $selected) $select.='selected';
-	            $select.='>'.$item->label.'</option>';
+	            $select.='>'.dol_escape_htmltag($item->label).'</option>';
 			}
     	
 		$select.='</select>';
-		$select.='<script>$(function(){$("#select_'.$id.'").select2()})</script>';
+		$select.='<script>$(function(){$("#select_'.dol_escape_htmltag($id).'").select2()})</script>';
 	    return $select;
 	}
 	
@@ -484,6 +519,9 @@ class JobPosition extends Commonobject{
         $modcore = new modrecrutement($this->db);
         
         $lastversion    = $modcore->version;
+        if (!function_exists('dolibarr_set_const')) {
+            require_once DOL_DOCUMENT_ROOT.'/core/lib/admin.lib.php';
+        }
         $currentversion = dolibarr_get_const($this->db, 'RECRUT_LAST_VERSION_OF_MODULE', $conf->entity);
         
         if (!$currentversion || ($currentversion && $lastversion != $currentversion)){
@@ -504,13 +542,13 @@ class JobPosition extends Commonobject{
 			  	`rowid` int(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
 			  	`label` varchar(255),
 			  	`gestionnaire` int(11) NOT NULL,
-	  			`entity` int(11) NOT NULL DEFAULT ".$conf->entity."
+	  			`entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity."
 			);";
 		$resql = $this->db->query($sql);
 
 		// ALTER TABLE  DEPARTEMENT
 		
-		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."departements` ADD `entity` int(11) NOT NULL DEFAULT ".$conf->entity);
+		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."departements` ADD `entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity);
 		$resql = $this->db->query("ALTER TABLE  `".MAIN_DB_PREFIX."departements` MODIFY label varchar(355) NULL");
 
 
@@ -526,19 +564,19 @@ class JobPosition extends Commonobject{
 			  	`nb_nouveauemploye` int(11) NULL,
 			  	`description` text NULL,
 			   	`responsable_RH` int(11) NULL,
-	  			`entity` int(11) NOT NULL DEFAULT ".$conf->entity."
+	  			`entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity."
 			);";
 		$resql = $this->db->query($sql);
-		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."JobPosition` ADD `entity` int(11) NOT NULL DEFAULT ".$conf->entity);
+		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."JobPosition` ADD `entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity);
 
 		$sql = "CREATE TABLE IF NOT EXISTS `".MAIN_DB_PREFIX."Source` (
 			  	`rowid` int(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
 			  	`source` varchar(255) NULL,
-	  			`entity` int(11) NOT NULL DEFAULT ".$conf->entity."
+	  			`entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity."
 			);";
 		$resql = $this->db->query($sql);
 
-		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."Source` ADD `entity` int(11) NOT NULL DEFAULT ".$conf->entity);
+		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."Source` ADD `entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity);
 
 		$sql = "CREATE TABLE IF NOT EXISTS `".MAIN_DB_PREFIX."cv_recrutement` (
 			  	`rowid` int(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -548,20 +586,20 @@ class JobPosition extends Commonobject{
 			  	`candidature` int(11) NULL,
 			  	`type` varchar(20) NULL,
 			  	`date` date NULL,
-	  			`entity` int(11) NOT NULL DEFAULT ".$conf->entity."
+	  			`entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity."
 			);";
 		$resql = $this->db->query($sql);
-		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."cv_recrutement` ADD `entity` int(11) NOT NULL DEFAULT ".$conf->entity);
+		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."cv_recrutement` ADD `entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity);
 
 		$sql = "CREATE TABLE IF NOT EXISTS `".MAIN_DB_PREFIX."candid_events` (
 			  	`rowid` int(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
 			  	`event` varchar(255) NULL,
 			  	`fk_candidat` int(11) NULL,
 			  	`date` datetime NULL,
-	  			`entity` int(11) NOT NULL DEFAULT ".$conf->entity."
+	  			`entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity."
 			);";
 		$resql = $this->db->query($sql);
-		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."candid_events` ADD `entity` int(11) NOT NULL DEFAULT ".$conf->entity);
+		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."candid_events` ADD `entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity);
 
 		$sql = "CREATE TABLE IF NOT EXISTS `".MAIN_DB_PREFIX."candidatures` (
 		  	`rowid` int(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -587,11 +625,11 @@ class JobPosition extends Commonobject{
 		   	`etape` int(11) NULL,
 		   	`employe` int(2) NULL,
 		   	`refuse` int(2) NULL,
-  			`entity` int(11) NOT NULL DEFAULT ".$conf->entity."
+  			`entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity."
 		);";
 		$resql = $this->db->query($sql);
 		
-		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."candidatures` ADD `entity` int(11) NOT NULL DEFAULT ".$conf->entity);
+		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."candidatures` ADD `entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity);
 		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."candidatures` ADD prenom varchar(355) NULL");
 
 
@@ -599,10 +637,10 @@ class JobPosition extends Commonobject{
 		  	`rowid` int(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
 		  	`label` varchar(255) NULL,
 		  	`color` varchar(10) NULL,
-  			`entity` int(11) NOT NULL DEFAULT ".$conf->entity."
+  			`entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity."
 		);";
 		$resql = $this->db->query($sql);
-		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."etapescandidature` ADD `entity` int(11) NOT NULL DEFAULT ".$conf->entity);
+		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."etapescandidature` ADD `entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity);
 
 		// $sql = "CREATE TABLE IF NOT EXISTS `".MAIN_DB_PREFIX."etapescandidature` (
 		// 	  	`rowid` int(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -623,18 +661,18 @@ class JobPosition extends Commonobject{
 		  	`rowid` int(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
 		  	`label` varchar(255) NULL,
 		  	`color` varchar(255) NULL,
-  			`entity` int(11) NOT NULL DEFAULT ".$conf->entity."
+  			`entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity."
 		);";
 		$resql = $this->db->query($sql);
-		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."Tag` ADD `entity` int(11) NOT NULL DEFAULT ".$conf->entity);
+		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."Tag` ADD `entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity);
 
 		$sql = "CREATE TABLE IF NOT EXISTS `".MAIN_DB_PREFIX."RecruitmentDegree` (
 		  	`rowid` int(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
 		  	`label` varchar(250) DEFAULT NULL,
-  			`entity` int(11) NOT NULL DEFAULT ".$conf->entity."
+  			`entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity."
 		);";
 		$resql = $this->db->query($sql);
-		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."RecruitmentDegree` ADD `entity` int(11) NOT NULL DEFAULT ".$conf->entity);
+		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."RecruitmentDegree` ADD `entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity);
 
 		$sql ="INSERT INTO `".MAIN_DB_PREFIX."RecruitmentDegree` (`rowid`, `label`) VALUES
 		(1, 'B.Tech'),
@@ -648,10 +686,10 @@ class JobPosition extends Commonobject{
 		  	`rowid` int(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
 		  	`label` varchar(250) DEFAULT NULL,
 		  	`fk_degree` int(11) DEFAULT NULL,
-  			`entity` int(11) NOT NULL DEFAULT ".$conf->entity."
+  			`entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity."
 		);";
 		$resql = $this->db->query($sql);
-		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."rect_majors` ADD `entity` int(11) NOT NULL DEFAULT ".$conf->entity);
+		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."rect_majors` ADD `entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity);
 
 		$sql = "CREATE TABLE IF NOT EXISTS `".MAIN_DB_PREFIX."levels_candid` (
 		  	`rowid` int(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -659,11 +697,11 @@ class JobPosition extends Commonobject{
 		  	`fk_major` int(11) DEFAULT NULL,
 		  	`fk_degree` int(11) DEFAULT NULL,
 		  	`year` int(11) DEFAULT NULL,
-  			`entity` int(11) NOT NULL DEFAULT ".$conf->entity."
+  			`entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity."
 		);";
 		$resql = $this->db->query($sql);
 		
-		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."levels_candid` ADD `entity` int(11) NOT NULL DEFAULT ".$conf->entity);
+		$resql = $this->db->query("ALTER TABLE `".MAIN_DB_PREFIX."levels_candid` ADD `entity` int(11) NOT NULL DEFAULT ".(int) $conf->entity);
 			
 
 		$sql = "INSERT INTO `".MAIN_DB_PREFIX."rect_majors` (`rowid`, `fk_degree`, `label`) VALUES

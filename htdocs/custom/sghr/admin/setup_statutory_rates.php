@@ -15,20 +15,32 @@ if (!$res && file_exists("../../../main.inc.php"))   { $res = @include '../../..
 if (!$res && file_exists("../../../../main.inc.php")){ $res = @include '../../../../main.inc.php'; }
 if (!$res) die('Cannot load main.inc.php');
 
+// Entry gate (first statement after the loader): administrators only (internal users), module enabled
+if (!isModEnabled('sghr') || empty($user->id) || $user->socid > 0 || empty($user->admin)) {
+	accessforbidden();
+}
+
 require_once DOL_DOCUMENT_ROOT.'/core/lib/admin.lib.php';
 dol_include_once('sghr/lib/sghr.lib.php');
 
-if (!$user->admin) accessforbidden();
+// Entry gate: top of this file.
 $langs->loadLangs(array('sghr@sghr', 'admin'));
 
 $action = GETPOST('action', 'aZ');
 $rowid  = GETPOST('rowid',  'int');
 $tab    = GETPOST('tab', 'aZ') ?: 'sdl';
 
+// Write actions require a POST request with a valid CSRF token (a plain GET link must never trigger them)
+if (in_array($action, array('add', 'edit', 'delete'), true) && ($_SERVER['REQUEST_METHOD'] !== 'POST' || !verifyToken(GETPOST('token', 'aZ09')))) {
+	setEventMessages($langs->trans('InvalidToken'), null, 'errors');
+	$action = '';
+}
+
 // ── ACTIONS ──────────────────────────────────────────────────────────────────
 if ($action === 'add' || $action === 'edit') {
 	$fields = array(
-		'rate_type'      => GETPOST('rate_type', 'aZ'),
+		// 'aZ09' (not 'aZ'): rate types such as SDL_RATE / SHG_CDAC contain underscores and were emptied by 'aZ'
+		'rate_type'      => GETPOST('rate_type', 'aZ09'),
 		'effective_date' => GETPOST('effective_date', 'alpha'),
 		'rate_value'     => GETPOST('rate_value', 'float'),
 		'ceiling'       => GETPOST('ceiling', 'float'),
@@ -50,7 +62,7 @@ if ($action === 'add' || $action === 'edit') {
 			setEventMessages($langs->trans('SDLRateUpdated'), null, 'mesgs');
 		} else {
 			$db->rollback();
-			setEventMessages($db->lasterror(), null, 'errors');
+			setEventMessages(dol_escape_htmltag($db->lasterror()), null, 'errors');
 		}
 	} else {
 		$cols = implode(',', array_keys($fields));
@@ -61,7 +73,7 @@ if ($action === 'add' || $action === 'edit') {
 			setEventMessages($langs->trans('SDLRateAdded'), null, 'mesgs');
 		} else {
 			$db->rollback();
-			setEventMessages($db->lasterror(), null, 'errors');
+			setEventMessages(dol_escape_htmltag($db->lasterror()), null, 'errors');
 		}
 	}
 	header('Location: setup_statutory_rates.php?tab='.$tab); exit;
@@ -75,7 +87,7 @@ if ($action === 'delete' && $rowid) {
 		setEventMessages($langs->trans('SDLRateDeleted'), null, 'mesgs');
 	} else {
 		$db->rollback();
-		setEventMessages($db->lasterror(), null, 'errors');
+		setEventMessages(dol_escape_htmltag($db->lasterror()), null, 'errors');
 	}
 	header('Location: setup_statutory_rates.php?tab='.$tab); exit;
 }
@@ -93,7 +105,7 @@ $linkback = '<a href="'.DOL_URL_ROOT.'/admin/modules.php">'.$langs->trans('BackT
 print load_fiche_titre($langs->trans('StatutoryRates'), $linkback, 'sghr@sghr');
 
 $head = sghrAdminPrepareHead();
-dol_fiche_head($head, 'statutory_rates', $langs->trans('StatutoryRates'), -1, 'sghr@sghr');
+print dol_get_fiche_head($head, 'statutory_rates', $langs->trans('StatutoryRates'), -1, 'sghr@sghr');
 
 // Tabs for different rate types
 $tabs = array(
@@ -132,7 +144,7 @@ if ($tab === 'sdl') {
 		print '<div class="div-table-responsive-no-min" style="max-width:700px">';
 		print '<form method="POST" action="setup_statutory_rates.php">';
 		print '<input type="hidden" name="action" value="'.($editRow ? 'edit' : 'add').'">';
-		if ($editRow) print '<input type="hidden" name="rowid" value="'.$editRow->rowid.'">';
+		if ($editRow) print '<input type="hidden" name="rowid" value="'.(int) $editRow->rowid.'">';
 		print '<input type="hidden" name="tab" value="sdl">';
 		print '<input type="hidden" name="token" value="'.newToken().'">';
 		print '<table class="border tableforfield centpercent">';
@@ -193,9 +205,9 @@ if ($tab === 'sdl') {
 		print '<td class="right">$'.number_format((float)$r->max_amount,2).'</td>';
 		print '<td>'.dol_escape_htmltag($r->note).'</td>';
 		print '<td>';
-		print '<a href="setup_statutory_rates.php?action=show_edit&rowid='.$r->rowid.'&tab=sdl">'.img_picto('Edit','edit').'</a> ';
+		print '<a href="setup_statutory_rates.php?action=show_edit&rowid='.(int) $r->rowid.'&tab=sdl">'.img_picto('Edit','edit').'</a> ';
 		print '<form method="POST" action="setup_statutory_rates.php" style="display:inline" onsubmit="return confirm(\'Delete this rate row?\');">';
-		print '<input type="hidden" name="action" value="delete"><input type="hidden" name="rowid" value="'.$r->rowid.'">';
+		print '<input type="hidden" name="action" value="delete"><input type="hidden" name="rowid" value="'.(int) $r->rowid.'">';
 		print '<input type="hidden" name="tab" value="sdl">';
 		print '<input type="hidden" name="token" value="'.newToken().'">';
 		print '<button type="submit" class="buttongen smallpaddingimp">'.img_picto('Delete','delete').'</button></form>';
@@ -229,7 +241,7 @@ if (isset($shgTypes[$tab])) {
 		print '<div class="div-table-responsive-no-min" style="max-width:700px">';
 		print '<form method="POST" action="setup_statutory_rates.php">';
 		print '<input type="hidden" name="action" value="'.($editRow ? 'edit' : 'add').'">';
-		if ($editRow) print '<input type="hidden" name="rowid" value="'.$editRow->rowid.'">';
+		if ($editRow) print '<input type="hidden" name="rowid" value="'.(int) $editRow->rowid.'">';
 		print '<input type="hidden" name="tab" value="'.$tab.'">';
 		print '<input type="hidden" name="token" value="'.newToken().'">';
 		print '<table class="border tableforfield centpercent">';
@@ -280,9 +292,9 @@ if (isset($shgTypes[$tab])) {
 		print '<td class="right">$'.number_format((float)$r->rate_value,2).'</td>';
 		print '<td>'.dol_escape_htmltag($r->note).'</td>';
 		print '<td>';
-		print '<a href="setup_statutory_rates.php?action=show_edit&rowid='.$r->rowid.'&tab='.$tab.'">'.img_picto('Edit','edit').'</a> ';
+		print '<a href="setup_statutory_rates.php?action=show_edit&rowid='.(int) $r->rowid.'&tab='.$tab.'">'.img_picto('Edit','edit').'</a> ';
 		print '<form method="POST" action="setup_statutory_rates.php" style="display:inline" onsubmit="return confirm(\'Delete this rate row?\');">';
-		print '<input type="hidden" name="action" value="delete"><input type="hidden" name="rowid" value="'.$r->rowid.'">';
+		print '<input type="hidden" name="action" value="delete"><input type="hidden" name="rowid" value="'.(int) $r->rowid.'">';
 		print '<input type="hidden" name="tab" value="'.$tab.'">';
 		print '<input type="hidden" name="token" value="'.newToken().'">';
 		print '<button type="submit" class="buttongen smallpaddingimp">'.img_picto('Delete','delete').'</button></form>';
@@ -292,5 +304,5 @@ if (isset($shgTypes[$tab])) {
 	print '</table></div>';
 }
 
-dol_fiche_end();
+print dol_get_fiche_end();
 llxFooter(); $db->close();

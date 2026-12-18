@@ -5,7 +5,14 @@ if (! $res && file_exists("../../../../main.inc.php")) $res=@include("../../../.
 if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../../../../main.inc.php"); // sghr deeper
 if (! $res && file_exists("../../main.inc.php")) $res=@include("../../main.inc.php");       // For root directory
 if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main.inc.php"); // For "custom" 
+if (! $res) { die('Include of main fails'); }
 
+
+// Entry gate: module enabled, internal user only, cv read right (checked before any other include).
+if (!isModEnabled('sghr')) accessforbidden();
+if (empty($user->id) || $user->socid > 0) accessforbidden();
+dol_include_once('/sghr/lib/sghr.lib.php');
+if (!$user->admin && !sghr_user_has_right($user, 'cv->read')) accessforbidden();
 
 dol_include_once('/sghr/cv/class/Cv.class.php');
 dol_include_once('/sghr/cv/class/Skill.class.php');
@@ -23,21 +30,25 @@ $Skill = new Skill($db);
 $form           = new Form($db);
 
 $var 				= true;
-$sortfield 			= ($_GET['sortfield']) ? $_GET['sortfield'] : "rowid";
-$sortorder 			= ($_GET['sortorder']) ? $_GET['sortorder'] : "DESC";
-$id 				= (int) $_GET['id'];
-$action   			= $_GET['action'];
+$sortfield 			= GETPOST('sortfield', 'aZ09') ? GETPOST('sortfield', 'aZ09') : "rowid";
+// Only real columns of llx_Skill can be used to sort
+if (!in_array($sortfield, array('rowid', 'name', 'icon'), true)) $sortfield = 'rowid';
+$sortorder 			= preg_match('/^(asc|desc)$/i', GETPOST('sortorder', 'aZ09')) ? strtoupper(GETPOST('sortorder', 'aZ09')) : "DESC";
+$id 				= (int) GETPOST('id', 'int');
+$action   			= GETPOST('action', 'aZ09');
 
-if (!$user->rights->sghr->cv->read) {
-	accessforbidden();
-}
+// The cv read right is checked by the entry gate above.
 
 
 $srch_name = GETPOST('srch_name');
 $srch_value 		= GETPOST('srch_value');
 
 
-$filter .= (!empty($srch_name)) ? " AND name like '%".$srch_name."%'" : "";
+$filter = '';
+$param = '';	// extra url parameters for the sort links (none on this list)
+if ($srch_name !== '') {
+	$filter .= " AND name LIKE '%".$db->escape($db->escapeforlike($srch_name))."%'";	// escaped LIKE pattern
+}
 
 
 
@@ -45,8 +56,8 @@ $filter .= (!empty($srch_name)) ? " AND name like '%".$srch_name."%'" : "";
 $limit 	= $conf->liste_limit+1;
 
 $page 	= GETPOST("page",'int');
-$page = is_numeric($page) ? $page : 0;
-$page = $page == -1 ? 0 : $page;
+$page = (int) $page;
+if ($page < 0) $page = 0;	// no "show all" mode on this list
 $offset = $limit * $page;
 $pageprev = $page - 1;
 $pagenext = $page + 1;
@@ -67,34 +78,36 @@ $morejs  = array();
 llxHeader(array(), $modname,'','','','',$morejs,0,0);
 
 
-print_barre_liste($modname, $page, $_SERVER["PHP_SELF"], "", $sortfield, $sortorder, "", $nbrtotal, $nbrtotalnofiltr);
-$id_ecv=GETPOST('id_ecv');
+print_barre_liste($modname, $page, dol_escape_htmltag($_SERVER["PHP_SELF"]), "", $sortfield, $sortorder, "", max(0, (int) $nbrtotal), '');
+$id_ecv = (int) GETPOST('id_ecv', 'int');
 // if(!empty($id_ecv)){
 // 	$head = ecvAdminPrepareHead($id_ecv);
 //     dol_fiche_head($head,'Skill','',	0,"Skill@Skill");
 // }
 
-print '<form method="get" action="'.$_SERVER["PHP_SELF"].'" class="competcecv">'."\n";
-    print '<input name="pagem" type="hidden" value="'.$page.'">';
-    print '<input name="offsetm" type="hidden" value="'.$offset.'">';
-    print '<input name="limitm" type="hidden" value="'.$limit.'">';
-    print '<input name="filterm" type="hidden" value="'.$filter.'">';
+print '<form method="get" action="'.dol_escape_htmltag($_SERVER["PHP_SELF"]).'" class="competcecv">'."\n";
+    print '<input name="pagem" type="hidden" value="'.(int) $page.'">';
+    print '<input name="offsetm" type="hidden" value="'.(int) $offset.'">';
+    print '<input name="limitm" type="hidden" value="'.(int) $limit.'">';
+    print '<input name="filterm" type="hidden" value="'.dol_escape_htmltag($filter).'">';
 
     print '<div style="float: right; margin: 8px;">';
-    	print '<a href="card.php?action=add" class="butAction" >'.$langs->trans("Add").'</a>';
+    	if ($user->admin || sghr_user_has_right($user, 'cv->write')) {
+    		print '<a href="card.php?action=add" class="butAction" >'.$langs->trans("Add").'</a>';
+    	}
     print '</div>';
 
     print '<table id="table-1" class="noborder" style="width: 100%;" >';
     print '<thead>';
 
         print '<tr class="liste_titre">';
-			print_liste_field_titre($langs->trans("ecv_competence"), $_SERVER["PHP_SELF"], "", "", $param, 'align="left"', $sortfield, $sortorder);
-			print_liste_field_titre($langs->trans("ecv_icon_competence"), $_SERVER["PHP_SELF"], "", "", $param, 'align="left"', $sortfield, $sortorder);
+			print_liste_field_titre($langs->trans("ecv_competence"), dol_escape_htmltag($_SERVER["PHP_SELF"]), "", "", $param, 'align="left"', $sortfield, $sortorder);
+			print_liste_field_titre($langs->trans("ecv_icon_competence"), dol_escape_htmltag($_SERVER["PHP_SELF"]), "", "", $param, 'align="left"', $sortfield, $sortorder);
             print '<th align="center">'.$langs->trans("Action").'</th>';
         print '</tr>';
 
         print '<tr class="liste_titre nc_filtrage_tr">';
-            print '<td align="left"><input style="max-width: 129px;" type="text" class="" id="srch_name" name="srch_name" value="'.$srch_name.'"/></td>';
+            print '<td align="left"><input style="max-width: 129px;" type="text" class="" id="srch_name" name="srch_name" value="'.dol_escape_htmltag($srch_name).'"/></td>';
 
             print '<td align="left"></td>';
             print '<td align="center">';
@@ -106,6 +119,7 @@ print '<form method="get" action="'.$_SERVER["PHP_SELF"].'" class="competcecv">'
 	$colspn = 5;
 	$cvProfile->fetch($id_ecv);
 
+$bc = array(0 => 'class="pair"', 1 => 'class="impair"');
 		if (count($Skill->rows) > 0) {
 			for ($i=0; $i < count($Skill->rows) ; $i++) {
 
@@ -115,20 +129,23 @@ print '<form method="get" action="'.$_SERVER["PHP_SELF"].'" class="competcecv">'
 
 				print '<tr '.$bc[$var].' >';
 		    		print '<td align="left" style=""> ';
-		    		print '<a href="'.dol_buildpath('/sghr/cv/gestion_competance/card.php?id='.$item->rowid,2).'" >';
-		    		print  $item->name;
+		    		print '<a href="'.dol_buildpath('/sghr/cv/skill_admin/card.php?id='.(int) $item->rowid, 2).'" >';
+		    		print dol_escape_htmltag($item->name);
 		    		print '</a></td>';
 		    		print '<td align="left" style="">';
 		    		print '<div> <ul style="padding: 0;list-style: none;">';
 				        if($item->icon){
 		                    print '<li>';
-		                        $minifile = getImageFileNameForSize($item->icon, '');  
+		                        $minifile = basename((string) $item->icon);
 		                        // $dt_files = getAdvancedPreviewUrl('ecv', 'Skill/'.$item->rowid.'/'.$minifile, 1, '&entity='.(!empty($object->entity)?$object->entity:$conf->entity));
-		                        $dt_files = getAdvancedPreviewUrl('ecv', 'Skill/'.$minifile, 1, '&entity='.(!empty($object->entity)?$object->entity:$conf->entity));
+		                        $dt_files = getAdvancedPreviewUrl('ecv', 'Skill/'.$minifile, 1, '&entity='.(int) $conf->entity);
+	                        // getAdvancedPreviewUrl() returns an empty array when the file type is not allowed for preview
+	                        if (is_array($dt_files) && !empty($dt_files['url'])) {
 
-		                        print ' <a href="'.$dt_files['url'].'" class="'.$dt_files['css'].'" target="'.$dt_files['target'].'" mime="'.$dt_files['mime'].'">' ;
-		                            print '<img class="photo" title="'.$minifile.'" height="20px" alt="Fichier binaire" src="'.$dt_files['url'].'" border="0" name="image" >';
+		                        print ' <a href="'.dol_escape_htmltag($dt_files['url']).'" class="'.dol_escape_htmltag($dt_files['css']).'" target="'.dol_escape_htmltag($dt_files['target']).'" mime="'.dol_escape_htmltag($dt_files['mime']).'">' ;
+		                            print '<img class="photo" title="'.dol_escape_htmltag($minifile).'" height="20px" alt="Fichier binaire" src="'.dol_escape_htmltag($dt_files['url']).'" border="0" name="image" >';
 		                        print '</a> ';
+	                        }
 		                    print '</li>';
 				        }
 				        print '</ul></div>';

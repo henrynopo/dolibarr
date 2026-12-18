@@ -70,8 +70,8 @@ class SghrRecord extends CommonObject
 	{
 		$sql  = "SELECT pl.*, p.pay_year, p.pay_month, u.lastname, u.firstname";
 		$sql .= " FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line pl";
-		$sql .= " INNER JOIN ".MAIN_DB_PREFIX."sgpayroll_payroll p ON p.rowid = pl.fk_payroll";
-		$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = pl.fk_user";
+		$sql .= " INNER JOIN ".MAIN_DB_PREFIX."sgpayroll_payroll p ON p.rowid = pl.fk_payroll AND p.entity = ".(int)$this->entity;
+		$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = pl.fk_user AND u.entity IN (".getEntity('user').")";
 		$sql .= " WHERE pl.rowid = ".(int)$rowid." AND pl.entity = ".(int)$this->entity;
 		$res  = $this->db->query($sql);
 		if (!$res || $this->db->num_rows($res) === 0) return 0;
@@ -99,6 +99,8 @@ class SghrRecord extends CommonObject
 	/** Save or update a payslip line using computed result array */
 	public function savePayslipLine(User $user)
 	{
+		global $langs;
+
 		// Find or create parent payroll run for this month
 		if (empty($this->fk_payroll)) {
 			$ref = 'PAY-'.$this->pay_year.'-'.str_pad($this->pay_month, 2, '0', STR_PAD_LEFT);
@@ -111,9 +113,16 @@ class SghrRecord extends CommonObject
 			}
 		}
 
-		// Check existing line
-		$chk = $this->db->query("SELECT rowid FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE fk_payroll=".(int)$this->fk_payroll." AND fk_user=".(int)$this->fk_user);
-		$existId = ($chk && $this->db->num_rows($chk) > 0) ? $this->db->fetch_object($chk)->rowid : 0;
+		// Check existing line (status needed: this method is an UPSERT and must never overwrite a locked line)
+		$chk = $this->db->query("SELECT rowid, status FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE fk_payroll=".(int)$this->fk_payroll." AND fk_user=".(int)$this->fk_user." AND entity=".(int)$this->entity);
+		$existObj = ($chk && $this->db->num_rows($chk) > 0) ? $this->db->fetch_object($chk) : null;
+		$existId  = $existObj ? (int)$existObj->rowid : 0;
+		if ($existId && $existObj->status !== 'draft') {
+			// The line was submitted/approved/paid since the page was loaded (or the caller skipped its
+			// own check): overwriting would reset amounts and status with no trigger run.
+			$this->error = $langs->trans('ErrorPayslipNotDraft');
+			return -1;
+		}
 
 		$cols = array('fk_payroll','fk_user','entity','basic_salary','work_days','prorated_salary',
 			'allowances_total','allowances_json','bonus','commission','overtime_pay','overtime_hours',
@@ -141,7 +150,7 @@ class SghrRecord extends CommonObject
 			foreach ($cols as $c) {
 				$set[] = $c.'='.$valForCol($c);
 			}
-			$sql = "UPDATE ".MAIN_DB_PREFIX."sgpayroll_payroll_line SET ".implode(',',$set).",tms=NOW() WHERE rowid=".(int)$existId;
+			$sql = "UPDATE ".MAIN_DB_PREFIX."sgpayroll_payroll_line SET ".implode(',',$set).",tms=NOW() WHERE rowid=".(int)$existId." AND entity=".(int)$this->entity;
 			$res = $this->db->query($sql);
 			if (!$res) { $this->error = $this->db->lasterror(); return -1; }
 			$this->id = $existId;
@@ -154,63 +163,92 @@ class SghrRecord extends CommonObject
 			$this->id = $this->db->last_insert_id(MAIN_DB_PREFIX.'sgpayroll_payroll_line');
 		}
 
-		// Update run header totals
+		// Update run header totals (lines and header restricted to the current entity)
+		$lineScope = "fk_payroll=p.rowid AND entity=".(int)$this->entity;
 		$this->db->query(
 			"UPDATE ".MAIN_DB_PREFIX."sgpayroll_payroll p SET"
-			." total_gross=(SELECT SUM(gross_salary) FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE fk_payroll=p.rowid),"
-			." total_net=(SELECT SUM(net_pay) FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE fk_payroll=p.rowid),"
-			." total_employer_cpf=(SELECT SUM(employer_cpf) FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE fk_payroll=p.rowid),"
-			." total_employee_cpf=(SELECT SUM(employee_cpf) FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE fk_payroll=p.rowid),"
-			." total_sdl=(SELECT SUM(sdl_amount) FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE fk_payroll=p.rowid)"
-			." WHERE p.rowid=".(int)$this->fk_payroll
+			." total_gross=(SELECT SUM(gross_salary) FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE ".$lineScope."),"
+			." total_net=(SELECT SUM(net_pay) FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE ".$lineScope."),"
+			." total_employer_cpf=(SELECT SUM(employer_cpf) FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE ".$lineScope."),"
+			." total_employee_cpf=(SELECT SUM(employee_cpf) FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE ".$lineScope."),"
+			." total_sdl=(SELECT SUM(sdl_amount) FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE ".$lineScope.")"
+			." WHERE p.rowid=".(int)$this->fk_payroll." AND p.entity=".(int)$this->entity
 		);
 		return $this->id;
 	}
 
-	/** Update just the status of a line */
+	/** Update just the status of a line. Returns 1 on success, -1 (with $this->error set) when refused or failed. */
 	public function saveStatus(User $user)
 	{
-		$sql = "UPDATE ".MAIN_DB_PREFIX."sgpayroll_payroll_line SET status='".$this->db->escape($this->status)."'";
-		$sql .= ", tms=NOW() WHERE rowid=".(int)$this->id;
+		global $langs;
+
+		// Legal transitions only. The APPROVED trigger posts accounting entries, mails and archives
+		// the PDF: a line must never be approved twice, and a PAID line is final.
+		$allowedFrom = array(
+			'submitted' => array('draft'),
+			'approved'  => array('draft', 'submitted'),
+			'paid'      => array('approved'),
+			'draft'     => array('approved'),
+		);
+		$newStatus = (string)$this->status;
+		if (!isset($allowedFrom[$newStatus])) {
+			$this->error = $langs->trans('SghrPayslipStatusLocked', $newStatus);
+			return -1;
+		}
+
+		// Status change conditioned on the current status: 0 affected row = locked line or concurrent
+		// change (double-click on Approve). Triggers only fire on a real transition.
+		$sql = "UPDATE ".MAIN_DB_PREFIX."sgpayroll_payroll_line SET status='".$this->db->escape($newStatus)."'";
+		$sql .= ", tms=NOW() WHERE rowid=".(int)$this->id." AND entity=".(int)$this->entity;
+		$sql .= " AND status IN ('".implode("','", $allowedFrom[$newStatus])."')";
 		$res = $this->db->query($sql);
 		if (!$res) {
 			// Keep the SQL error: without it the page would show a blank "Approval failed".
 			$this->error = $this->db->lasterror();
 			return -1;
 		}
-		if ($res && $this->status === 'approved') {
+		if ((int)$this->db->affected_rows($res) < 1) {
+			$current = '';
+			$chk = $this->db->query("SELECT status FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE rowid=".(int)$this->id." AND entity=".(int)$this->entity);
+			if ($chk && $obj = $this->db->fetch_object($chk)) $current = $obj->status;
+			$this->error = $langs->trans('SghrPayslipStatusLocked', $current);
+			return -1;
+		}
+		$result = 1;
+
+		if ($newStatus === 'approved') {
 			$res_trigger = $this->call_trigger('SGHR_PAYROLLLINE_APPROVED', $user);
 			if ($res_trigger < 0) {
 				// Trigger messages are far more precise than the (usually empty) DB error.
 				$this->error = !empty($this->errors) ? implode(' | ', $this->errors) : $this->db->lasterror();
-				$res = -1;
+				$result = -1;
 			}
 		}
 
 		// Unapprove: notify so monthly aggregates (CPF & Levies social contribution) are refreshed
-		if ($res >= 0 && $this->status === 'draft') {
+		if ($result > 0 && $newStatus === 'draft') {
 			$res_trigger = $this->call_trigger('SGHR_PAYROLLLINE_UNAPPROVED', $user);
 			if ($res_trigger < 0) {
 				$this->error = !empty($this->errors) ? implode(' | ', $this->errors) : $this->db->lasterror();
-				$res = -1;
+				$result = -1;
 			}
 		}
 
 		// Auto-update parent batch status
-		if ($res >= 0 && !empty($this->fk_payroll)) {
+		if ($result > 0 && !empty($this->fk_payroll)) {
 			// Check if all lines are approved or paid
-			$sqlC = "SELECT COUNT(rowid) as total, SUM(IF(status IN ('approved','paid'), 1, 0)) as completed FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE fk_payroll=".(int)$this->fk_payroll;
+			$sqlC = "SELECT COUNT(rowid) as total, SUM(IF(status IN ('approved','paid'), 1, 0)) as completed FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE fk_payroll=".(int)$this->fk_payroll." AND entity=".(int)$this->entity;
 			$resC = $this->db->query($sqlC);
 			if ($resC && $objC = $this->db->fetch_object($resC)) {
 				if ($objC->total > 0 && $objC->total == $objC->completed) {
-					$this->db->query("UPDATE ".MAIN_DB_PREFIX."sgpayroll_payroll SET status='approved' WHERE rowid=".(int)$this->fk_payroll." AND status != 'approved'");
+					$this->db->query("UPDATE ".MAIN_DB_PREFIX."sgpayroll_payroll SET status='approved' WHERE rowid=".(int)$this->fk_payroll." AND entity=".(int)$this->entity." AND status != 'approved'");
 				} else {
-					$this->db->query("UPDATE ".MAIN_DB_PREFIX."sgpayroll_payroll SET status='draft' WHERE rowid=".(int)$this->fk_payroll." AND status != 'draft'");
+					$this->db->query("UPDATE ".MAIN_DB_PREFIX."sgpayroll_payroll SET status='draft' WHERE rowid=".(int)$this->fk_payroll." AND entity=".(int)$this->entity." AND status != 'draft'");
 				}
 			}
 		}
 
-		return $res;
+		return $result;
 	}
 
 	/**
@@ -221,13 +259,15 @@ class SghrRecord extends CommonObject
 	{
 		global $conf;
 		$entity = (int)($conf->entity ?? 1);
-		$sql  = "SELECT pl.rowid, pl.fk_user, pl.gross_salary, pl.employee_cpf, pl.net_pay, pl.status,";
+		// Employer CPF / SDL / SHG / claims are needed by the payroll summary PDF (totals would print 0 otherwise)
+		$sql  = "SELECT pl.rowid, pl.fk_user, pl.gross_salary, pl.employee_cpf, pl.employer_cpf, pl.sdl_amount,";
+		$sql .= " pl.shg_cdac, pl.shg_ecf, pl.shg_mbmf, pl.shg_sinda, pl.claims_total, pl.net_pay, pl.status,";
 		$sql .= " p.ref, p.pay_year, p.pay_month, u.lastname, u.firstname";
 		$sql .= " FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line pl";
 		$sql .= " INNER JOIN ".MAIN_DB_PREFIX."sgpayroll_payroll p ON p.rowid = pl.fk_payroll";
-		$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = pl.fk_user";
+		$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = pl.fk_user AND u.entity IN (".getEntity('user').")";
 		$sql .= " WHERE p.pay_year=".(int)$year." AND p.pay_month=".(int)$month;
-		$sql .= " AND p.entity = ".$entity;
+		$sql .= " AND p.entity = ".$entity." AND pl.entity = ".$entity;
 		if ($ownUserId > 0) $sql .= " AND pl.fk_user=".(int)$ownUserId;
 		$sql .= " ORDER BY u.lastname, u.firstname";
 

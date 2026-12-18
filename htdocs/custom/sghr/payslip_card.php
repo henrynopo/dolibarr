@@ -7,6 +7,10 @@
  * \file        payslip_card.php
  * \ingroup sghr
  * \brief       Single employee payslip create / view / edit
+ *              Access is never implicit: opening a line needs sghr_can_view_payroll_line()
+ *              (drafts only for company-wide viewers / editors), creating a line needs
+ *              company-wide edit scope, every write action needs edit rights on the owner
+ *              + a valid CSRF token + the status rules (approved/paid are read-only).
  */
 
 $res = 0;
@@ -24,29 +28,85 @@ dol_include_once('sghr/class/employee.class.php');
 dol_include_once('sghr/class/payrollrecord.class.php');
 dol_include_once('sghr/lib/sghr.lib.php');
 if (!isModEnabled('sghr')) accessforbidden();
-$langs->loadLangs(array('sghr@sghr'));
+// Internal users only: an external third-party contact must never reach payroll data
+if (empty($user->id) || $user->socid > 0) accessforbidden();
+// 'errors' carries the core ErrorXxx keys used below (ErrorBadParameters, ErrorRecordNotFound, ...)
+$langs->loadLangs(array('sghr@sghr', 'errors'));
 
 // Hooks
 $hookmanager->initHooks(array('sghrpayslipcard'));
 
 $id     = GETPOST('id', 'int');
 $fkUser = GETPOST('fk_user', 'int');
-$action = GETPOST('action', 'aZ');
+$action = GETPOST('action', 'aZ09');	// aZ09, not aZ: 'send_email' contains an underscore
+
+// ── Security gate (nothing is printed before this block) ─────────────────────
+// Access is never implicit: every request needs a sghr payroll scope.
+//   edit scope 'all' : company-wide HR — may create/edit the payslip of any employee.
+//   sghr_can_view_payroll_line() : who may open an existing line; a DRAFT is only visible to
+//                                  company-wide viewers or to people who may edit the owner.
+$searchYear  = GETPOST('search_year', 'int');
+$searchMonth = GETPOST('search_month', 'int');
+$editScope   = sghr_get_payroll_scope($db, $user, 'edit');
+// The period selector submits fk_user + search_year + search_month WITHOUT id (see below):
+// that is navigation, not creation, so self-service / team viewers must be allowed through.
+$isPeriodNav = ($id <= 0 && $fkUser > 0 && $searchYear > 0 && $searchMonth >= 1 && $searchMonth <= 12);
 
 // Load payroll line or init
 $payLine = new SghrRecord($db);
 if ($id > 0) {
-	$payLine->fetch($id);
-	$fkUser = $payLine->fk_user;
+	// fetch() is entity-filtered: unknown id or line of another entity → refuse
+	if ($payLine->fetch($id) <= 0) accessforbidden();
+	$fkUser = (int) $payLine->fk_user;
+	if (!sghr_can_view_payroll_line($db, $user, $fkUser, $payLine->status)) accessforbidden();
+} elseif ($isPeriodNav) {
+	if (!sghr_can_view_payroll_user($db, $user, (int) $fkUser)) accessforbidden();
+	$fkUser = (int) $fkUser;
+} else {
+	// Create form (no id): company-wide edit scope only
+	if ($editScope !== 'all') accessforbidden();
+	$fkUser = max(0, (int) $fkUser);
+	// "All" is still bounded by the entity: the form must not even name a user of another entity
+	if ($fkUser > 0 && !sghr_user_is_in_entity_scope($db, $fkUser)) accessforbidden();
 }
+$canCreate = ($id <= 0 && $editScope === 'all');
+$canEditLine = ($fkUser > 0) ? sghr_can_edit_payroll_user($db, $user, (int) $fkUser) : false;
 
-$isSelf = ($fkUser > 0 && $fkUser == $user->id);
-$canView = $user->admin 
-		|| $user->hasRight('sghr', 'payroll', 'approve') 
-		|| $user->hasRight('sghr', 'payroll', 'read')
-		|| ($isSelf && ($user->hasRight('sghr', 'employee', 'self_write') || $user->hasRight('sghr', 'payroll', 'read')));
+// Navigation context ONLY (never used for access decisions): the card was opened from an
+// employee's payslips tab when its link carried fk_user / mode=own. It is kept across the page's
+// own redirects and forms so "Back" returns to that tab instead of the run list.
+$fromTab = ((int) GETPOST('fk_user', 'int') > 0 || GETPOST('mode', 'aZ') === 'own');
+$ctxUrl  = $fromTab ? '&fk_user='.(int)$fkUser : '';
 
-if (!$canView) accessforbidden();
+// ── Create mode: an employee/period that already has a payslip is edited, never re-created ──
+// savePayslipLine() is an UPSERT on (fk_payroll, fk_user). Computing from the empty create form
+// would overwrite the existing draft with blank values AND deduct its AL encashment days from
+// the HRM balance a second time (the $oldAlDays reversal only exists on the edit path, $id > 0).
+// So land the caller on the existing draft before anything is computed or saved. Only the
+// company-wide edit scope reaches this point (see gate above). A non-draft line is NOT followed
+// here on purpose: it stays refused by the create-mode guard below (SghrPayslipStatusLocked).
+if ($id <= 0 && $fkUser > 0) {
+	// Same period resolution as the create form (URL parameters, else the current month)
+	$dupYear  = GETPOST('pay_year', 'int')  ?: (int) dol_print_date(dol_now(), '%Y');
+	$dupMonth = GETPOST('pay_month', 'int') ?: (int) dol_print_date(dol_now(), '%m');
+	if ($dupMonth >= 1 && $dupMonth <= 12 && $dupYear >= 2000 && $dupYear <= 2100) {
+		$sqlDup = "SELECT pl.rowid, pl.status FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line pl";
+		$sqlDup .= " INNER JOIN ".MAIN_DB_PREFIX."sgpayroll_payroll p ON p.rowid = pl.fk_payroll";
+		$sqlDup .= " WHERE pl.fk_user = ".(int)$fkUser." AND p.pay_year = ".(int)$dupYear." AND p.pay_month = ".(int)$dupMonth;
+		$sqlDup .= " AND pl.entity = ".(int)$conf->entity." AND p.entity = ".(int)$conf->entity;
+		$sqlDup .= " ORDER BY pl.rowid DESC";
+		$resDup = $db->query($sqlDup);
+		if ($resDup) {
+			$oDup = $db->fetch_object($resDup);
+			$db->free($resDup);
+			if ($oDup && $oDup->status === 'draft') {
+				setEventMessages($langs->trans('ErrorRecordAlreadyExists'), null, 'warnings');
+				header('Location: payslip_card.php?id='.(int)$oDup->rowid.$ctxUrl);
+				exit;
+			}
+		}
+	}
+}
 
 // Load employee
 $emp = new SghrEmployee($db);
@@ -57,37 +117,102 @@ $empUser = new User($db);
 if ($fkUser > 0) $empUser->fetch($fkUser);
 
 // ── Period selector: resolve search_year/search_month to id or pay_year/pay_month ─
-$searchYear  = GETPOST('search_year', 'int');
-$searchMonth = GETPOST('search_month', 'int');
-if ($fkUser > 0 && $searchYear > 0 && $searchMonth >= 1 && $searchMonth <= 12) {
+if ($isPeriodNav) {
 	$sqlPeriod = "SELECT pl.rowid FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line pl";
 	$sqlPeriod .= " INNER JOIN ".MAIN_DB_PREFIX."sgpayroll_payroll p ON p.rowid = pl.fk_payroll";
 	$sqlPeriod .= " WHERE pl.fk_user = ".(int)$fkUser." AND p.pay_year = ".(int)$searchYear." AND p.pay_month = ".(int)$searchMonth;
-	$sqlPeriod .= " AND pl.entity = ".(int)$conf->entity;
+	$sqlPeriod .= " AND pl.entity = ".(int)$conf->entity." AND p.entity = ".(int)$conf->entity;
+	// Same filters as the list: never redirect to a line outside the caller's scope or to a draft
+	// the caller is not allowed to see.
+	$sqlPeriod .= sghr_payroll_restrict_sql($db, $user, 'view', 'pl.fk_user');
+	$sqlPeriod .= sghr_payroll_hide_draft_sql($db, $user, 'pl.fk_user', 'pl.status');
+	$sqlPeriod .= " ORDER BY pl.rowid DESC";
 	$resPeriod = $db->query($sqlPeriod);
 	if ($resPeriod && $db->num_rows($resPeriod) > 0) {
 		$row = $db->fetch_object($resPeriod);
-		header('Location: payslip_card.php?id='.(int)$row->rowid);
+		header('Location: payslip_card.php?id='.(int)$row->rowid.$ctxUrl);
 		exit;
 	}
-	// No payslip for this period: show create form for that period
-	header('Location: payslip_card.php?fk_user='.(int)$fkUser.'&pay_year='.(int)$searchYear.'&pay_month='.(int)$searchMonth);
+	// No visible payslip for this period: HR gets the create form, everyone else goes back to the list
+	if ($canCreate) {
+		header('Location: payslip_card.php?fk_user='.(int)$fkUser.'&pay_year='.(int)$searchYear.'&pay_month='.(int)$searchMonth);
+	} else {
+		setEventMessages($langs->trans('NoPayrollFound'), null, 'warnings');
+		header('Location: payslip_list.php?mode=own&fk_user='.(int)$fkUser);
+	}
 	exit;
 }
 
 // ── ACTIONS ──────────────────────────────────────────────────────────────────
 
+$writeActions = array('compute', 'approve', 'unapprove', 'delete', 'send_email');
+$isWrite = in_array($action, $writeActions, true);
+
+// CSRF: every state-changing action must carry a valid session token.
+if ($isWrite && !verifyToken(GETPOST('token', 'aZ09'))) {
+	setEventMessages($langs->trans('InvalidToken'), null, 'errors');
+	$action = '';
+}
+
+// Scope gate for writes: the caller must be allowed to edit this employee (never the
+// employee themselves); creating additionally needs company-wide edit scope. Approved/paid
+// lines are read-only (status rules are enforced in each action block below).
+if ($isWrite && (!$canEditLine || ($id <= 0 && !$canCreate))) {
+	if ($id <= 0 && $canCreate && $fkUser <= 0) {
+		setEventMessages($langs->trans('ErrorNoEmployeeSelected'), null, 'errors');
+	} else {
+		setEventMessages($langs->trans('NotEnoughPermissions'), null, 'errors');
+	}
+	$action = '';
+}
+
 // Tamper guard: recompute is only allowed on draft lines; approved/paid/submitted
 // payslips must be unapproved (approve right) before they can be changed again.
-if ($action === 'compute' && $id > 0 && in_array($payLine->status, array('approved', 'paid', 'submitted'))) {
+if ($action === 'compute' && $id > 0 && in_array($payLine->status, array('approved', 'paid', 'submitted'), true)) {
 	setEventMessages($langs->trans('ErrorPayslipNotDraft'), null, 'errors');
 	$action = '';
 }
 
-if ($action === 'compute' && ($user->admin || $user->hasRight('sghr', 'payroll', 'create'))) {
-	// Gather inputs from POST
-	$payYear  = GETPOST('pay_year', 'int');
-	$payMonth = GETPOST('pay_month', 'int');
+// Create-mode guard: savePayslipLine() is an UPSERT on (fk_payroll, fk_user). If a line already
+// exists for this employee/period, "creating" would silently overwrite it with no status check.
+// Refuse unless every existing line of that period is a draft.
+if ($action === 'compute' && $id <= 0) {
+	$chkYear  = GETPOST('pay_year', 'int');
+	$chkMonth = GETPOST('pay_month', 'int');
+	$sqlChk = "SELECT pl.status FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line pl";
+	$sqlChk .= " INNER JOIN ".MAIN_DB_PREFIX."sgpayroll_payroll p ON p.rowid = pl.fk_payroll";
+	$sqlChk .= " WHERE pl.fk_user = ".(int)$fkUser." AND p.pay_year = ".(int)$chkYear." AND p.pay_month = ".(int)$chkMonth;
+	$sqlChk .= " AND pl.entity = ".(int)$conf->entity." AND p.entity = ".(int)$conf->entity;
+	$resChk = $db->query($sqlChk);
+	$lockedStatus = '';
+	while ($resChk && ($oChk = $db->fetch_object($resChk))) {
+		if ($oChk->status !== 'draft') { $lockedStatus = $oChk->status; break; }
+	}
+	if ($resChk) $db->free($resChk);
+	if ($lockedStatus !== '') {
+		setEventMessages($langs->trans('SghrPayslipStatusLocked', dol_escape_htmltag($lockedStatus)), null, 'errors');
+		$action = '';
+	}
+}
+
+// Edit/approve scope (本人免审自批禁止 / 下属 / 全部): recomputing pay data is an
+// HR action — company-wide (payroll->approve) or the team manager (approve_team,
+// subordinates only). Never the employee themselves.
+if ($action === 'compute' && $canEditLine && ($id > 0 || $canCreate)) {
+	// Period of the compute. Edit mode ($id > 0): the STORED period of the loaded line, i.e. of its
+	// payroll run (fetch() joins p.pay_year / p.pay_month) — never the posted one. savePayslipLine()
+	// upserts on the stored (fk_payroll, fk_user), so the row can never move to another period:
+	// working days / UPL / pay date computed for a posted year-month would silently be saved into
+	// the original period's row. Create mode keeps the form values.
+	$payYear  = ($id > 0) ? (int) $payLine->pay_year  : GETPOST('pay_year', 'int');
+	$payMonth = ($id > 0) ? (int) $payLine->pay_month : GETPOST('pay_month', 'int');
+	// A payslip is one calendar month: refuse a tampered period before touching the database
+	if ($payMonth < 1 || $payMonth > 12 || $payYear < 2000 || $payYear > 2100) {
+		setEventMessages($langs->trans('ErrorBadParameters'), null, 'errors');
+		$action = '';
+	}
+}
+if ($action === 'compute') {
 	$workDaysInput_raw = GETPOST('work_days', 'alpha');
 	$workDaysInput = ($workDaysInput_raw !== '' && $workDaysInput_raw !== null) ? (float) price2num($workDaysInput_raw) : 0;
 	$refreshWD = GETPOST('refresh_work_days', 'int');
@@ -193,31 +318,37 @@ if ($action === 'compute' && ($user->admin || $user->hasRight('sghr', 'payroll',
 		}
 	}
 
+	// Days the STORED line has already deducted from the HRM balance (edit path only). Reversal
+	// uses the stored basic salary / work days: they are the ones its amount was computed with.
+	$oldAlDays = ($id > 0) ? sghr_al_days_from_amount($payLine->al_encashment ?? 0, $payLine->basic_salary ?? 0, $payLine->work_days ?? 0) : 0.0;
+
 	// AL encashment: validate against HRM Annual Leave balance (must have sufficient days)
 	$alDaysToEncash = (float)($inputs['al_days_encash'] ?? 0);
 	$computeAlValid = true;
 	$alBalanceHRMCompute = ($fkUser > 0) ? sghr_get_al_balance_from_hrm($db, $fkUser) : 0.0;
+	// The days this line already deducted are part of what it may use again (they are reversed on
+	// save), otherwise a draft that used up the whole balance could never be re-computed.
+	$alAvailable = $alBalanceHRMCompute + $oldAlDays;
 	if ($alDaysToEncash > 0) {
-		if ($alDaysToEncash > $alBalanceHRMCompute) {
-			setEventMessages($langs->trans('AlEncashmentInsufficientBalance', $alDaysToEncash, $alBalanceHRMCompute), null, 'errors');
+		if ($alDaysToEncash > $alAvailable) {
+			setEventMessages($langs->trans('AlEncashmentInsufficientBalance', $alDaysToEncash, $alAvailable), null, 'errors');
 			$computeAlValid = false;
 			// Keep user's entered days for re-display: set payLine so form shows requested days
 			$payLine->al_encashment = SghrCalc::calculateALEncashment((float)($payLine->basic_salary ?? $emp->basic_salary ?? 0), (float)$workDays, $alDaysToEncash);
 		}
 	}
+	// A negative number of days is never a valid encashment (the input is min="0"): it would skip the
+	// balance check above and, once the delta is applied, CREDIT the HRM Annual Leave balance.
+	if ($alDaysToEncash < 0) {
+		setEventMessages($langs->trans('ErrorBadParameters'), null, 'errors');
+		$computeAlValid = false;
+	}
 
 	if ($computeAlValid) {
-	dol_syslog('sgpayroll payslip_card: starting compute fk_user='.$fkUser.' bonus='.($inputs['bonus'] ?? 0).' aw_total_input='.(($inputs['bonus'] ?? 0) + ($inputs['commission'] ?? 0) + ($inputs['al_encashment'] ?? 0) + ($inputs['other_aw'] ?? 0)), LOG_INFO);
+	// Log ids only: amounts (bonus, AW, gross) are payroll data and never belong in the syslog
+	dol_syslog('sgpayroll payslip_card: starting compute fk_user='.$fkUser.' id='.$id, LOG_INFO);
 	$result = SghrCalc::computePayrollLine($db, $emp, $inputs);
-	dol_syslog('sgpayroll payslip_card: computed payslip fk_user='.$fkUser.' gross='.($result['gross_salary'] ?? 0), LOG_INFO);
-
-	// Old AL encashment days (for HRM balance delta when updating existing payslip)
-	$oldAlDays = 0.0;
-	if ($id > 0 && (float)($payLine->al_encashment ?? 0) > 0) {
-		$wd = (float)$workDays;
-		$basic = (float)($payLine->basic_salary ?? 0);
-		if ($wd > 0 && $basic > 0) $oldAlDays = round((float)$payLine->al_encashment / ($basic / $wd), 2);
-	}
+	dol_syslog('sgpayroll payslip_card: computed payslip fk_user='.$fkUser.' id='.$id.' has_gross='.(empty($result['gross_salary']) ? 0 : 1), LOG_INFO);
 
 	// Persist
 	$payLine->fk_user       = $fkUser;
@@ -269,7 +400,7 @@ if ($action === 'compute' && ($user->admin || $user->hasRight('sghr', 'payroll',
 				'mesgs'
 			);
 		}
-		header('Location: payslip_card.php?id='.$newId);
+		header('Location: payslip_card.php?id='.$newId.$ctxUrl);
 		exit;
 	} else {
 		$db->rollback();
@@ -279,7 +410,14 @@ if ($action === 'compute' && ($user->admin || $user->hasRight('sghr', 'payroll',
 	} // end if ($computeAlValid)
 }
 
-if ($action === 'approve' && $user->hasRight('sghr', 'payroll', 'approve') && $id > 0) {
+if ($action === 'approve' && $canEditLine && $id > 0) {
+	// Status rule: only a draft (or a line waiting for approval) can be approved. Without this
+	// check a re-approve on a PAID line would reset its status and re-send the payslip email.
+	if (!in_array($payLine->status, array('draft', 'submitted'), true)) {
+		setEventMessages($langs->trans('SghrPayslipStatusLocked', dol_escape_htmltag($payLine->status)), null, 'errors');
+		header('Location: payslip_card.php?id='.(int)$id.$ctxUrl);
+		exit;
+	}
 	$db->begin();
 	$payLine->status = 'approved';
 	$res = $payLine->saveStatus($user);
@@ -314,7 +452,7 @@ if ($action === 'approve' && $user->hasRight('sghr', 'payroll', 'approve') && $i
 				} else {
 					$emailResult = sgpayroll_send_payslip_email($db, $payLine, $empUser, $langs, $conf);
 					if ($emailResult > 0) {
-						setEventMessages($langs->trans('PayslipEmailSent', $empUser->email), null, 'mesgs');
+						setEventMessages($langs->trans('PayslipEmailSent', dol_escape_htmltag($empUser->email)), null, 'mesgs');
 					} elseif ($emailResult < 0) {
 						setEventMessages($langs->trans('PayslipEmailFailed'), null, 'warnings');
 					}
@@ -326,15 +464,14 @@ if ($action === 'approve' && $user->hasRight('sghr', 'payroll', 'approve') && $i
 		}
 	} else {
 		$db->rollback();
-		setEventMessages($langs->trans('PayslipApproveFailed').($payLine->error ? ': '.$payLine->error : ''), null, 'errors');
+		setEventMessages($langs->trans('PayslipApproveFailed').($payLine->error ? ': '.dol_escape_htmltag($payLine->error) : ''), null, 'errors');
 	}
-	header('Location: payslip_card.php?id='.$id);
+	header('Location: payslip_card.php?id='.$id.$ctxUrl);
 	exit;
 }
 
 // ── Manual re-send email ──────────────────────────────────────────────────────
-if ($action === 'send_email' && $id > 0 && $payLine->status === 'approved' &&
-	($user->admin || $user->hasRight('sghr', 'payroll', 'approve'))) {
+if ($action === 'send_email' && $id > 0 && $payLine->status === 'approved' && $canEditLine) {
 	
 	$today_jdate = dol_mktime(0, 0, 0, dol_print_date(dol_now(), '%m'), dol_print_date(dol_now(), '%d'), dol_print_date(dol_now(), '%Y'));
 	$payment_jdate = $payLine->payment_date ? $db->jdate($payLine->payment_date) : 0;
@@ -343,12 +480,12 @@ if ($action === 'send_email' && $id > 0 && $payLine->status === 'approved' &&
 	} else {
 		$emailResult = sgpayroll_send_payslip_email($db, $payLine, $empUser, $langs, $conf);
 		if ($emailResult > 0) {
-			setEventMessages($langs->trans('PayslipEmailSent', $empUser->email), null, 'mesgs');
+			setEventMessages($langs->trans('PayslipEmailSent', dol_escape_htmltag($empUser->email)), null, 'mesgs');
 		} else {
 			setEventMessages($langs->trans('PayslipEmailFailed'), null, 'errors');
 		}
 	}
-	header('Location: payslip_card.php?id='.$id);
+	header('Location: payslip_card.php?id='.$id.$ctxUrl);
 	exit;
 }
 
@@ -359,9 +496,13 @@ if (!$readOnly && $fkUser > 0) {
 	$sqlC = "SELECT SUM(total_ttc) as total FROM ".MAIN_DB_PREFIX."expensereport";
 	$sqlC .= " WHERE fk_user_author = ".(int)$fkUser;
 	$sqlC .= " AND fk_statut = 5"; // Approved (D22: 5=approved, 4=cancelled)
-	// Filter by the month of this payroll run
-	$payYear  = $payLine->pay_year  ?: (int) dol_print_date(dol_now(), '%Y');
-	$payMonth = $payLine->pay_month ?: (int) dol_print_date(dol_now(), '%m');
+	$sqlC .= " AND entity = ".(int)$conf->entity;
+	// Filter by the month of this payroll run. Edit mode ($id > 0): the STORED period of the loaded
+	// line only — a posted pay_year / pay_month is ignored, like in the compute action (the row
+	// never changes period). On the create form the object has no period yet: use the requested
+	// one instead of the current month.
+	$payYear  = ($id > 0) ? (int) $payLine->pay_year  : ((int) GETPOST('pay_year', 'int')  ?: (int) dol_print_date(dol_now(), '%Y'));
+	$payMonth = ($id > 0) ? (int) $payLine->pay_month : ((int) GETPOST('pay_month', 'int') ?: (int) dol_print_date(dol_now(), '%m'));
 	$sqlC .= " AND date_debut >= '".$db->idate(dol_get_first_day($payYear, $payMonth))."'";
 	$sqlC .= " AND date_debut <= '".$db->idate(dol_get_last_day($payYear, $payMonth))."'";
 	$resC = $db->query($sqlC);
@@ -378,6 +519,7 @@ if (!$readOnly && $fkUser > 0) {
 	$sqlH = "SELECT SUM(nb_open_day) as nb_days FROM ".MAIN_DB_PREFIX."holiday";
 	$sqlH .= " WHERE fk_user = ".(int)$fkUser;
 	$sqlH .= " AND statut = 3"; // Approved
+	$sqlH .= " AND entity = ".(int)$conf->entity;
 	$sqlH .= " AND date_debut >= '".$db->idate(dol_get_first_day($payYear, $payMonth))."'";
 	$sqlH .= " AND date_debut <= '".$db->idate(dol_get_last_day($payYear, $payMonth))."'";
 	// We assume type of leave with code 'UNPAID' or similar exists. 
@@ -401,7 +543,12 @@ if (!$readOnly && $fkUser > 0) {
 	if ($resTbl && $db->num_rows($resTbl) > 0) {
 		$sqlT = "SELECT SUM(total_duration) as total_seconds FROM ".MAIN_DB_PREFIX."timesheet_per_month";
 		$sqlT .= " WHERE fk_user = ".(int)$fkUser;
-		$sqlT .= " AND month = '".$db->escape($payYear . sprintf('%02d', $payMonth))."'";
+		$sqlT .= " AND month = '".$db->escape((int)$payYear . sprintf('%02d', (int)$payMonth))."'";
+		// Schema of this third-party table is unknown: filter by entity only when the column exists
+		$resCol = $db->query("SHOW COLUMNS FROM ".MAIN_DB_PREFIX."timesheet_per_month LIKE 'entity'");
+		$hasEntityCol = ($resCol && $db->num_rows($resCol) > 0);
+		if ($resCol) $db->free($resCol);
+		if ($hasEntityCol) $sqlT .= " AND entity = ".(int)$conf->entity;
 
 		$resT = $db->query($sqlT);
 		if ($resT) {
@@ -419,7 +566,13 @@ if (!$readOnly && $fkUser > 0) {
 	}
 }
 
-if ($action === 'unapprove' && $user->hasRight('sghr', 'payroll', 'approve') && $id > 0) {
+if ($action === 'unapprove' && $canEditLine && $id > 0) {
+	// Status rule: only an APPROVED line goes back to draft (a PAID payslip is final).
+	if ($payLine->status !== 'approved') {
+		setEventMessages($langs->trans('SghrPayslipStatusLocked', dol_escape_htmltag($payLine->status)), null, 'errors');
+		header('Location: payslip_card.php?id='.(int)$id.$ctxUrl);
+		exit;
+	}
 	$db->begin();
 	$payLine->status = 'draft';
 	$res = $payLine->saveStatus($user);
@@ -428,35 +581,50 @@ if ($action === 'unapprove' && $user->hasRight('sghr', 'payroll', 'approve') && 
 		setEventMessages($langs->trans('PayslipUnapproved'), null, 'mesgs');
 	} else {
 		$db->rollback();
-		setEventMessages($langs->trans('PayslipUnapproveFailed').($payLine->error ? ': '.$payLine->error : ''), null, 'errors');
+		setEventMessages($langs->trans('PayslipUnapproveFailed').($payLine->error ? ': '.dol_escape_htmltag($payLine->error) : ''), null, 'errors');
 	}
-	header('Location: payslip_card.php?id='.$id); exit;
+	header('Location: payslip_card.php?id='.(int)$id.$ctxUrl); exit;
 }
 
-if ($action === 'delete' && ($user->admin || $user->hasRight('sghr', 'payroll', 'create')) && $id > 0) {
+if ($action === 'delete' && $canEditLine && $id > 0) {
 	if ($payLine->status === 'draft') {
+		// AL encashment days to give back once the line is gone: computing the line deducted them
+		// from the HRM Annual Leave balance, so deleting it must reverse that (edit path: $oldAlDays).
+		$refundAlDays = sghr_al_days_from_amount($payLine->al_encashment ?? 0, $payLine->basic_salary ?? 0, $payLine->work_days ?? 0);
 		$db->begin();
-		$sql = "DELETE FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE rowid = ".(int)$id;
+		// rowid alone is not enough across entities: the line must belong to the current entity
+		// (fetch() above already proved the line exists in this entity)
+		$sql = "DELETE FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE rowid = ".(int)$id." AND entity = ".(int)$conf->entity;
 		if ($db->query($sql)) {
-			// Update run header totals
-			$db->query(
-				"UPDATE ".MAIN_DB_PREFIX."sgpayroll_payroll p SET"
-				." total_gross=COALESCE((SELECT SUM(gross_salary) FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE fk_payroll=p.rowid), 0),"
-				." total_net=COALESCE((SELECT SUM(net_pay) FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE fk_payroll=p.rowid), 0),"
-				." total_employer_cpf=COALESCE((SELECT SUM(employer_cpf) FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE fk_payroll=p.rowid), 0),"
-				." total_employee_cpf=COALESCE((SELECT SUM(employee_cpf) FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE fk_payroll=p.rowid), 0),"
-				." total_sdl=COALESCE((SELECT SUM(sdl_amount) FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE fk_payroll=p.rowid), 0)"
-				." WHERE p.rowid=".(int)$payLine->fk_payroll
-			);
+			// Update run header totals (lines of the current entity only)
+			$ent = (int) $conf->entity;
+			$sqlTot = "UPDATE ".MAIN_DB_PREFIX."sgpayroll_payroll p SET"
+				." total_gross=COALESCE((SELECT SUM(gross_salary) FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE fk_payroll=p.rowid AND entity = ".$ent."), 0),"
+				." total_net=COALESCE((SELECT SUM(net_pay) FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE fk_payroll=p.rowid AND entity = ".$ent."), 0),"
+				." total_employer_cpf=COALESCE((SELECT SUM(employer_cpf) FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE fk_payroll=p.rowid AND entity = ".$ent."), 0),"
+				." total_employee_cpf=COALESCE((SELECT SUM(employee_cpf) FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE fk_payroll=p.rowid AND entity = ".$ent."), 0),"
+				." total_sdl=COALESCE((SELECT SUM(sdl_amount) FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE fk_payroll=p.rowid AND entity = ".$ent."), 0)"
+				." WHERE p.rowid = ".(int)$payLine->fk_payroll." AND p.entity = ".$ent;
+			$db->query($sqlTot);
 			$db->commit();
+			if ($refundAlDays > 0) {
+				// Post-commit, like the deduction: ids only in the log
+				$refundRes = sghr_deduct_al_balance_hrm($db, $fkUser, -$refundAlDays);
+				if ($refundRes < 0) {
+					dol_syslog('sgpayroll payslip_card: AL balance refund failed after delete id='.(int)$id.' fk_user='.(int)$fkUser, LOG_ERR);
+					setEventMessages($langs->trans('AlEncashmentBalanceUpdateFailed'), null, 'warnings');
+				}
+			}
 			setEventMessages($langs->trans('RecordDeleted'), null, 'mesgs');
-			header('Location: payslip_list.php'); exit;
+			header('Location: payslip_list.php'.($fromTab ? '?fk_user='.(int)$fkUser : '')); exit;
 		} else {
 			$db->rollback();
-			setEventMessages($db->lasterror(), null, 'errors');
+			$delError = (string) $db->lasterror();
+			dol_syslog('sgpayroll payslip_card: delete failed id='.(int)$id.' '.$delError, LOG_ERR);
+			setEventMessages($delError !== '' ? $langs->trans('Error').': '.dol_escape_htmltag($delError) : $langs->trans('ErrorRecordNotFound'), null, 'errors');
 		}
 	} else {
-		setEventMessages('You must revert the payslip to Draft before deleting it.', null, 'warnings');
+		setEventMessages($langs->trans('SghrPayslipStatusLocked', dol_escape_htmltag($payLine->status)), null, 'warnings');
 	}
 }
 
@@ -467,14 +635,15 @@ $empName = dol_escape_htmltag(sgpayroll_format_employee_name($empUser->firstname
 print load_fiche_titre($langs->trans('Payslip').' — '.$empName, '', 'sghr@sghr');
 
 if ($fkUser > 0) {
-	$head = sghr_employee_prepare_head($fkUser);
-	dol_fiche_head($head, 'payslips', '', 0, '');
+	$head = sghr_employee_prepare_head((int) $fkUser);
+	print dol_get_fiche_head($head, 'payslips', '', 0, '');
 }
 
 // Status bar
 if ($id > 0) {
+	$statusKey = (string) $payLine->status;
 	print '<div class="statusline">';
-	print '<span class="badge '.sghr_status_class($payLine->status).'">'.ucfirst($payLine->status).'</span>';
+	print '<span class="badge '.dol_escape_htmltag(sghr_status_class($statusKey)).'">'.dol_escape_htmltag(ucfirst($statusKey)).'</span>';
 	print '</div><br>';
 }
 
@@ -509,7 +678,9 @@ if ($fkUser > 0) {
 }
 
 // ── FORM ─────────────────────────────────────────────────────────────────────
-$readOnly = (!$user->admin && !$user->hasRight('sghr', 'payroll', 'create')) || ($payLine->status === 'approved' || $payLine->status === 'paid');
+// Read-only unless the caller may edit this employee; an existing line must also be a draft
+// (create mode: $payLine is a new empty object, so the status test is skipped for $id <= 0).
+$readOnly = !$canEditLine || ($id > 0 && $payLine->status !== 'draft');
 $formAction = $readOnly ? '' : 'payslip_card.php';
 // Unify display: amounts as price() (e.g. 0.00); hours as "X.XX h" so "0" is not confused with OT hours
 $fmtAmount = function($v) { return price((float)$v); };
@@ -517,9 +688,9 @@ $fmtHours  = function($v) { return number_format((float)$v, 1, '.', '').' h'; };
 
 print '<form method="POST" action="'.$formAction.'">';
 print '<input type="hidden" name="action" value="compute">';
-print '<input type="hidden" name="fk_user" value="'.$fkUser.'">';
+print '<input type="hidden" name="fk_user" value="'.(int)$fkUser.'">';
 print '<input type="hidden" name="token" value="'.newToken().'">';
-if ($id > 0) print '<input type="hidden" name="id" value="'.$id.'">';
+if ($id > 0) print '<input type="hidden" name="id" value="'.(int)$id.'">';
 
 // ──── Pay Period ─────────────────────────────────────────────────────────────
 print '<div class="fichecenter"><div class="fichehalfleft">';
@@ -535,8 +706,8 @@ $now = dol_now();
 $payYearParam  = GETPOST('pay_year', 'int');
 $payMonthParam = GETPOST('pay_month', 'int');
 
-$yr  = $payLine->pay_year  ?: ($payYearParam ?: (int) dol_print_date($now, '%Y'));
-$mo  = $payLine->pay_month ?: ($payMonthParam ?: (int) dol_print_date($now, '%m'));
+$yr  = (int)($payLine->pay_year  ?: ($payYearParam ?: (int) dol_print_date($now, '%Y')));
+$mo  = (int)($payLine->pay_month ?: ($payMonthParam ?: (int) dol_print_date($now, '%m')));
 
 // Ensure the object knows its period for dependent logic
 if ($id <= 0) {
@@ -614,18 +785,23 @@ if (!isset($workDays)) {
 	}
 }
 
+// Year / Month are only editable on the create form: an existing line belongs to its payroll run
+// (savePayslipLine() upserts on the stored fk_payroll), so in edit mode they are plain text —
+// the period selector above switches to another line instead. No hidden input: the server derives
+// the period from the stored line anyway (see the compute action and the lookups above).
+$periodLocked = ($readOnly || $id > 0);
 print '<tr><td>'.$langs->trans('Year').'</td><td>';
-if ($readOnly) print dol_escape_htmltag($yr);
-else print '<input type="number" name="pay_year" value="'.$yr.'" min="2020" max="2050" class="flat width75">';
+if ($periodLocked) print dol_escape_htmltag($yr);
+else print '<input type="number" name="pay_year" value="'.(int)$yr.'" min="2020" max="2050" class="flat width75">';
 print '</td></tr>';
 print '<tr><td>'.$langs->trans('Month').'</td><td>';
-if ($readOnly) print dol_escape_htmltag(dol_print_date(dol_mktime(0, 0, 0, $mo, 1, $yr), '%B'));
+if ($periodLocked) print dol_escape_htmltag(dol_print_date(dol_mktime(0, 0, 0, $mo, 1, $yr), '%B'));
 else print sghr_select_month($mo, 'pay_month');
 print '</td></tr>';
 print '<tr><td>'.$langs->trans('WorkDaysInMonth').'</td><td>';
 if ($readOnly) print dol_escape_htmltag($workDays);
 else {
-	print '<input type="number" name="work_days" value="'.$workDays.'" min="1" max="31" class="flat width50" id="work_days_input">';
+	print '<input type="number" name="work_days" value="'.(float)$workDays.'" min="1" max="31" class="flat width50" id="work_days_input">';
 	print ' <button type="submit" name="refresh_work_days" value="1" class="butAction" style="padding: 2px 5px" title="'.$langs->trans('RefreshDaysFromSchedule').'">'.img_picto('', 'refresh').'</button>';
 }
 print '</td></tr>';
@@ -635,7 +811,7 @@ $bankDisplay = '—';
 if (!empty($emp->bank_name)) {
 	$bankDisplay = dol_escape_htmltag($emp->bank_name);
 	if (!empty($emp->bank_account) && strlen((string)$emp->bank_account) >= 4) {
-		$bankDisplay .= ' ****'.substr($emp->bank_account, -4);
+		$bankDisplay .= ' ****'.dol_escape_htmltag(substr((string)$emp->bank_account, -4));
 	}
 }
 // Payment Date: in draft (or new) always show default from pay period; only approved/paid use stored date
@@ -696,15 +872,15 @@ $actualRate  = (float)($payLine->exchange_rate ?: ($emp->exchange_rate ?? 1.0));
 	if ($currency !== 'SGD') {
 		print '<tr><td class="titlefield">'.$langs->trans('ContractSalary').'</td><td colspan="2">';
 		if ($readOnly) {
-			print $fmtAmount($salary_fc).' '.$currency;
+			print $fmtAmount($salary_fc).' '.dol_escape_htmltag($currency);
 		} else {
 			// 合同工资一般在员工资料里维护，这里只读展示，实际用于换算Basic Salary (SGD)
-			print $fmtAmount($salary_fc).' '.$currency;
+			print $fmtAmount($salary_fc).' '.dol_escape_htmltag($currency);
 		}
 		print '</td></tr>';
 	print '<tr><td class="titlefield">'.$langs->trans('ExchangeRate').'</td><td colspan="2">';
 	if ($readOnly) print number_format($actualRate, 4);
-	else print '<span class="opacitymedium">1 SGD =</span> <input type="number" name="exchange_rate" value="'.$actualRate.'" step="0.0001" class="flat width100 right"><span class="opacitymedium"> '.dol_escape_htmltag($currency).'</span>';
+	else print '<span class="opacitymedium">1 SGD =</span> <input type="number" name="exchange_rate" value="'.(float)$actualRate.'" step="0.0001" class="flat width100 right"><span class="opacitymedium"> '.dol_escape_htmltag($currency).'</span>';
 	print '</td></tr>';
 		// 对于多币种合同，Basic Salary (SGD) 为本次薪资单的实际基本工资，草稿状态下允许手动调整
 		$basicVal = (float)($payLine->basic_salary ?? 0);
@@ -820,7 +996,8 @@ if ($readOnly) {
 	print $langs->trans('AlDaysToEncash').': '.dol_escape_htmltag($alDaysDisplay !== '' ? $alDaysDisplay : '—').' '.$langs->trans('Days').' &nbsp; = &nbsp; '.$fmtAmount($payLine->al_encashment ?? 0);
 } else {
 	$alDaysVal = $alDaysDisplay !== '' ? $alDaysDisplay : '';
-	$alMaxAttr = ($alBalanceHRM > 0) ? ' max="'.(float)$alBalanceHRM.'"' : '';
+	// The days this line has already deducted stay available to it (they are reversed on save)
+	$alMaxAttr = ($alBalanceHRM > 0 || (float)$alDaysDisplay > 0) ? ' max="'.(float)((float)$alBalanceHRM + (float)$alDaysDisplay).'"' : '';
 	print '<span class="opacitymedium">'.$langs->trans('AlBalanceFromHRM').' '.number_format((float)$alBalanceHRM, 1, '.', '').' '.$langs->trans('Days').'</span><br>';
 	print '<input type="number" name="al_days_encash" id="al_days_encash" value="'.dol_escape_htmltag($alDaysVal).'" step="0.5" min="0"'.$alMaxAttr.' class="flat width80 right" placeholder="0"> '.$langs->trans('Days');
 	print ' <span id="al_encash_amount_display" class="opacitymedium"> = '.$fmtAmount($alEncashComputed).'</span>';
@@ -863,7 +1040,7 @@ print '<tr><td><b>'.$langs->trans('OvertimePay').'</b></td><td class="right"><b>
 if ($totalOtHours > 0) print ' <small class="opacitymedium">('.$fmtHours($totalOtHours).')</small>';
 print '</td></tr>';
 if ($mom72Warn) {
-	print '<tr><td colspan="2"><span class="warning small">&#9888; MOM: '.$langs->trans('OT72hWarning').' ('.$totalOtHours.'h)</span></td></tr>';
+	print '<tr><td colspan="2"><span class="warning small">&#9888; MOM: '.$langs->trans('OT72hWarning').' ('.(float)$totalOtHours.'h)</span></td></tr>';
 }
 print '</table></div>';
 
@@ -1023,37 +1200,46 @@ if (!$readOnly) {
 	print '<input type="submit" value="'.$langs->trans('Save').' / '.$langs->trans('Compute').'" class="butAction">';
 }
 print '</form>';
-if ($id > 0 && $payLine->status === 'draft' && ($user->admin || $user->hasRight('sghr', 'payroll', 'approve'))) {
+if ($id > 0 && $payLine->status === 'draft' && $canEditLine) {
 	print '<form method="POST" action="payslip_card.php" style="display:inline">';
-	print '<input type="hidden" name="action" value="approve"><input type="hidden" name="id" value="'.$id.'">';
+	print '<input type="hidden" name="action" value="approve"><input type="hidden" name="id" value="'.(int)$id.'">';
+	if ($fromTab) print '<input type="hidden" name="fk_user" value="'.(int)$fkUser.'">';
 	print '<input type="hidden" name="token" value="'.newToken().'">';
 	print '<input type="submit" value="'.$langs->trans('Approve').'" class="butAction">';
 	print '</form>';
 }
-if ($id > 0 && $payLine->status === 'approved' && ($user->admin || $user->hasRight('sghr', 'payroll', 'approve'))) {
+if ($id > 0 && $payLine->status === 'approved' && $canEditLine) {
 	print '<form method="POST" action="payslip_card.php" style="display:inline">';
-	print '<input type="hidden" name="action" value="unapprove"><input type="hidden" name="id" value="'.$id.'">';
+	print '<input type="hidden" name="action" value="unapprove"><input type="hidden" name="id" value="'.(int)$id.'">';
+	if ($fromTab) print '<input type="hidden" name="fk_user" value="'.(int)$fkUser.'">';
 	print '<input type="hidden" name="token" value="'.newToken().'">';
 	print '<input type="submit" value="'.$langs->trans('Modify').'" class="butAction">';
 	print '</form>';
 }
-if ($id > 0 && $payLine->status === 'draft' && ($user->admin || $user->hasRight('sghr', 'payroll', 'create'))) {
-	print '<form method="POST" action="payslip_card.php" style="display:inline" onsubmit="return confirm(\'Are you sure you want to delete this record?\');">';
-	print '<input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="'.$id.'">';
+if ($id > 0 && $payLine->status === 'draft' && $canEditLine) {
+	print '<form method="POST" action="payslip_card.php" style="display:inline" onsubmit="return confirm(\''.dol_escape_js($langs->transnoentities('ConfirmDelete')).'\');">';
+	print '<input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="'.(int)$id.'">';
+	if ($fromTab) print '<input type="hidden" name="fk_user" value="'.(int)$fkUser.'">';
 	print '<input type="hidden" name="token" value="'.newToken().'">';
 	print '<input type="submit" value="'.$langs->trans('Delete').'" class="butActionDelete">';
 	print '</form>';
 }
 if ($id > 0 && ($payLine->status === 'approved' || $payLine->status === 'paid')) {
-	print '<a href="export/pdf_payslip.php?id='.$id.'&mode=inline" class="butAction" target="_blank">'.img_picto('','pdf','class="paddingright"').$langs->trans('GeneratePDF').'</a>';
-	// Manual re-send payslip email
-	print '<form method="POST" action="payslip_card.php" style="display:inline">';
-	print '<input type="hidden" name="action" value="send_email"><input type="hidden" name="id" value="'.$id.'">';
-	print '<input type="hidden" name="token" value="'.newToken().'">';
-	print '<button type="submit" class="butAction" title="'.$langs->trans('PayslipEmailTooltip').'"><i class="fas fa-envelope fa-sm paddingright"></i>'.$langs->trans('ResendEmail').'</button>';
-	print '</form>';
+	print '<a href="export/pdf_payslip.php?id='.(int)$id.'&mode=inline" class="butAction" target="_blank">'.img_picto('','pdf','class="paddingright"').$langs->trans('GeneratePDF').'</a>';
+	// Manual re-send payslip email (edit/approve scope only)
+	if ($canEditLine) {
+		print '<form method="POST" action="payslip_card.php" style="display:inline">';
+		print '<input type="hidden" name="action" value="send_email"><input type="hidden" name="id" value="'.(int)$id.'">';
+		if ($fromTab) print '<input type="hidden" name="fk_user" value="'.(int)$fkUser.'">';
+		print '<input type="hidden" name="token" value="'.newToken().'">';
+		print '<button type="submit" class="butAction" title="'.$langs->trans('PayslipEmailTooltip').'"><i class="fas fa-envelope fa-sm paddingright"></i>'.$langs->trans('ResendEmail').'</button>';
+		print '</form>';
+	}
 }
-print '<a href="payslip_list.php" class="butActionRefused">'.$langs->trans('Back').'</a>';
+// Back: to the employee's payslips tab when the card was opened from it, else to the run list
+// ($fromTab / $fkUser are fixed above; access was already decided by the gate).
+$backUrl = ($fromTab && $fkUser > 0) ? 'payslip_list.php?fk_user='.(int)$fkUser : 'payslip_list.php';
+print '<a href="'.$backUrl.'" class="butActionRefused">'.$langs->trans('Back').'</a>';
 print '</div>';
 
 // Portal links
@@ -1128,9 +1314,9 @@ function deleteRow(rowId) {
 })();
 </script>
 <?php
+// Closes the <div class="tabBar"> opened by dol_get_fiche_head() above; nothing else is left open
 if ($fkUser > 0) {
-	dol_fiche_end();
-	print '</div>';
+	print dol_get_fiche_end();
 }
 llxFooter();
 $db->close();

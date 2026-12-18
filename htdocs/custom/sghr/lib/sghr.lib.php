@@ -73,24 +73,54 @@ function sghrAdminPrepareHead()
 }
 
 /**
- * Prepare head for employee profile tabs
+ * Prepare head for employee profile tabs. Only the tabs the current user is
+ * allowed to open are returned, so nobody lands on an "access denied" page.
  *
  * @param  int  $fkUser  Employee user ID
- * @return array         Tabs array for dol_fiche_head
+ * @param  User $user    Current user (defaults to the global $user)
+ * @return array         Tabs array for dol_get_fiche_head()
  */
-function sghr_employee_prepare_head($fkUser)
+function sghr_employee_prepare_head($fkUser, $user = null)
 {
-	global $langs;
+	global $db, $langs;
+
+	if (!is_object($user) && isset($GLOBALS['user']) && is_object($GLOBALS['user'])) $user = $GLOBALS['user'];
+	$fkUser = (int) $fkUser;
+	$self = (is_object($user) && (int) $user->id === $fkUser);
+	$isAdmin = (is_object($user) && !empty($user->admin));
+	$hasDb = (is_object($db) && is_object($user));
+	$otherParam = $self ? '' : '?fk_user='.$fkUser;
+
 	$head = array();
-	$head[0] = array('employee_card.php?fk_user='.$fkUser, $langs->trans('SGPayroll'), 'hr');
-	$head[1] = array('payslip_list.php?mode=own&fk_user='.$fkUser, $langs->trans('MyPayslips'), 'payslips');
-	$head[2] = array(dol_buildpath('/holiday/list.php', 1).'?fk_user='.$fkUser, $langs->trans('Leave'), 'leave');
-	$head[3] = array(dol_buildpath('/expensereport/list.php', 1).'?fk_user_author='.$fkUser, $langs->trans('ExpenseClaims'), 'claims');
-	$head[4] = array(dol_buildpath('/user/card.php', 1).'?id='.$fkUser.'&action=view&mainmenu=hrm', $langs->trans('HRProfile'), 'profile');
-	if (isModEnabled('hrm') || isModEnabled('skills')) {
+	// The card page has its own gate (admin, employee read/write, or own record with a
+	// self-service right): the tab is only offered when that gate will let this viewer in.
+	$canOpenCard = $isAdmin
+		|| (is_object($user) && ($user->hasRight('sghr', 'employee', 'read') || $user->hasRight('sghr', 'employee', 'write')))
+		|| ($self && $hasDb && sghr_has_selfservice_access($db, $user));
+	if ($canOpenCard) {
+		$head[0] = array('employee_card.php?fk_user='.$fkUser, $langs->trans('SGPayroll'), 'hr');
+	}
+
+	// Tabs 1-3 depend on the scope over THIS employee (own / subordinates / all), never on the global scope alone:
+	// a team manager gets them for each subordinate only, a self-service user for own record only.
+	if ($hasDb && sghr_can_view_user($db, $user, 'payroll', $fkUser)) {
+		$head[1] = array($self ? 'payslip_list.php?mode=own' : 'payslip_list.php'.$otherParam, $langs->trans($self ? 'MyPayslips' : 'SghrPayslips'), 'payslips');
+	}
+	if ($hasDb && sghr_can_view_user($db, $user, 'leave', $fkUser)) {
+		$head[2] = array('leave_list.php'.$otherParam, $langs->trans($self ? 'SghrMyLeave' : 'Leave'), 'leave');
+	}
+	if ($hasDb && sghr_can_view_user($db, $user, 'claims', $fkUser)) {
+		$head[3] = array('claims_list.php'.$otherParam, $langs->trans($self ? 'SghrMyClaims' : 'ExpenseClaims'), 'claims');
+	}
+	if (is_object($user) && ($isAdmin || $self || $user->hasRight('user', 'user', 'read'))) {
+		$head[4] = array(dol_buildpath('/user/card.php', 1).'?id='.$fkUser.'&action=view&mainmenu=hrm', $langs->trans('HRProfile'), 'profile');
+	}
+	if ((isModEnabled('hrm') || isModEnabled('skills')) && is_object($user) && ($isAdmin || $user->hasRight('hrm', 'all', 'read'))) {
 		$head[5] = array(dol_buildpath('/hrm/skill_tab.php', 1).'?id='.$fkUser.'&objecttype=user', $langs->trans('Skills'), 'skills');
 	}
-	$head[7] = array('documents_list.php?fk_user='.$fkUser, $langs->trans('Documents'), 'docs');
+	if ($hasDb && sghr_can_view_employee_documents($db, $user, $fkUser)) {
+		$head[7] = array('documents_list.php?fk_user='.$fkUser, $langs->trans('Documents'), 'docs');
+	}
 	return $head;
 }
 
@@ -195,6 +225,29 @@ function sghr_deduct_al_balance_hrm($db, $userId, $daysDelta)
 }
 
 /**
+ * Reverse of SghrCalc::calculateALEncashment(): the number of AL encashment days carried by a
+ * stored payslip line. The line only stores the amount, so the days it has deducted from the
+ * HRM balance (sghr_deduct_al_balance_hrm) are recovered from amount / daily rate. They must be
+ * given back whenever the line is recomputed with other days or is deleted.
+ * Always pass the STORED basic salary and work days of the line: they are the ones the amount
+ * was computed with.
+ *
+ * @param  float|string  $alAmount     Stored al_encashment of the line
+ * @param  float|string  $basicSalary  Stored basic_salary of the line
+ * @param  float|string  $workDays     Stored work_days of the line
+ * @return float                       Days, 0.0 when the line carries no encashment
+ */
+function sghr_al_days_from_amount($alAmount, $basicSalary, $workDays)
+{
+	$alAmount = (float) $alAmount;
+	$basic = (float) $basicSalary;
+	$wd = (float) $workDays;
+	if ($alAmount <= 0 || $basic <= 0 || $wd <= 0) return 0.0;
+
+	return round($alAmount / ($basic / $wd), 2);
+}
+
+/**
  * Round-down to nearest dollar for IRAS IR8A income fields (Salary, Bonus, Director's Fees, etc.).
  * @see https://www.iras.gov.sg/.../submit-employment-income-records
  *
@@ -223,123 +276,190 @@ function sghr_round_iras_deduction($amount)
  * All income and deduction amounts are rounded to nearest dollar per IRAS IR8A requirements.
  *
  * Called from iras_ais_review.php "Refresh from Payroll" action.
+ * Bulk implementation: one aggregate query, one allowance query, one preload of the
+ * existing rows, then one multi-row upsert per batch of employees (no query per employee).
  *
- * @param  DoliDB  $db
- * @param  int     $incomeYear   e.g. 2025 (income earned)
- * @param  int     $ya           e.g. 2026 (Year of Assessment)
- * @param  User    $user
- * @return void
+ * @param  DoliDB  $db         Database handler
+ * @param  int     $incomeYear e.g. 2025 (income earned)
+ * @param  int     $ya         e.g. 2026 (Year of Assessment)
+ * @param  User    $user       Current user
+ * @return int                 Number of employee rows written (inserted or refreshed), -1 on SQL error
  */
 function sgpayroll_rebuild_ais_rows($db, $incomeYear, $ya, $user)
 {
 	global $conf;
-	$entity = (int)$conf->entity;
 
-	// Aggregate payroll lines for all employees for the income year
-	$sql  = "SELECT pl.fk_user,";
-	$sql .= " SUM(COALESCE(pl.prorated_salary,0) + COALESCE(pl.al_encashment,0) + COALESCE(pl.other_aw,0)) AS ir8a_gross,";
-	$sql .= " SUM(COALESCE(pl.bonus,0))               AS bonus,";
-	$sql .= " SUM(COALESCE(pl.commission,0))          AS commission,";
-	$sql .= " SUM(COALESCE(pl.overtime_pay,0))        AS overtime_pay,";
-	$sql .= " SUM(COALESCE(pl.employee_cpf,0))        AS employee_cpf,";
-	$sql .= " SUM(COALESCE(pl.shg_mbmf,0))            AS shg_mbmf,";
-	$sql .= " SUM(COALESCE(pl.shg_sinda,0))           AS shg_sinda,";
-	$sql .= " SUM(COALESCE(pl.shg_cdac,0))            AS shg_cdac,";
-	$sql .= " SUM(COALESCE(pl.shg_ecf,0))             AS shg_ecf,";
-	$sql .= " SUM(COALESCE(pl.bik_value,0))           AS bik_value,";
-	// Transport & other from allowances_json: handle in PHP below
-	$sql .= " GROUP_CONCAT(pl.allowances_json) AS all_allowances_json";
-	$sql .= " FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line pl";
-	$sql .= " INNER JOIN ".MAIN_DB_PREFIX."sgpayroll_payroll p ON p.rowid = pl.fk_payroll";
-	$sql .= " WHERE p.pay_year = ".(int)$incomeYear;
-	$sql .= " AND pl.status IN ('approved','paid')";
-	$sql .= " AND p.entity = ".$entity;
-	$sql .= " GROUP BY pl.fk_user";
+	$entity     = (int) $conf->entity;
+	$incomeYear = (int) $incomeYear;
+	$ya         = (int) $ya;
+
+	$fromWhere  = " FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line pl";
+	$fromWhere .= " INNER JOIN ".MAIN_DB_PREFIX."sgpayroll_payroll p ON p.rowid = pl.fk_payroll";
+	$fromWhere .= " WHERE p.pay_year = ".$incomeYear;
+	$fromWhere .= " AND pl.status IN ('approved','paid')";
+	$fromWhere .= " AND p.entity = ".$entity;
+
+	$sumFields = array(
+		'ir8a_gross'   => 'SUM(COALESCE(pl.prorated_salary,0) + COALESCE(pl.al_encashment,0) + COALESCE(pl.other_aw,0))',
+		'bonus'        => 'SUM(COALESCE(pl.bonus,0))',
+		'commission'   => 'SUM(COALESCE(pl.commission,0))',
+		'overtime_pay' => 'SUM(COALESCE(pl.overtime_pay,0))',
+		'employee_cpf' => 'SUM(COALESCE(pl.employee_cpf,0))',
+		'shg_mbmf'     => 'SUM(COALESCE(pl.shg_mbmf,0))',
+		'shg_sinda'    => 'SUM(COALESCE(pl.shg_sinda,0))',
+		'shg_cdac'     => 'SUM(COALESCE(pl.shg_cdac,0))',
+		'shg_ecf'      => 'SUM(COALESCE(pl.shg_ecf,0))',
+		'bik_value'    => 'SUM(COALESCE(pl.bik_value,0))',
+	);
+
+	// 1) One aggregate query for all employees of the income year
+	$sql = "SELECT pl.fk_user";
+	foreach ($sumFields as $alias => $expr) {
+		$sql .= ", ".$expr." AS ".$alias;
+	}
+	$sql .= $fromWhere." GROUP BY pl.fk_user";
 
 	$res = $db->query($sql);
-	if (!$res) return;
-
+	if (!$res) {
+		dol_syslog(__FUNCTION__.' aggregate query failed: '.$db->lasterror(), LOG_ERR);
+		return -1;
+	}
+	$rows = array();
 	while ($obj = $db->fetch_object($res)) {
-		// Parse allowance JSON for transport vs other
-		$transportTotal = 0;
-		$otherTotal     = 0;
-		$allJsonStr     = $obj->all_allowances_json ?? '';
-		// The GROUP_CONCAT produces multiple JSON arrays; parse each
-		$parts = explode('[', str_replace('],[', '[|[', $allJsonStr));
-		foreach ($parts as $part) {
-			if (empty(trim($part))) continue;
-			$part = '[' . ltrim($part, '|');
-			$arr  = @json_decode($part, true);
-			if (is_array($arr)) {
-				foreach ($arr as $a) {
-					$label  = strtolower($a['label'] ?? '');
-					$amount = (float)($a['amount'] ?? 0);
-					if (strpos($label, 'transport') !== false) {
-						$transportTotal += $amount;
-					} else {
-						$otherTotal += $amount;
-					}
-				}
-			}
+		$row = array('transport' => 0.0, 'other' => 0.0);
+		foreach ($sumFields as $alias => $expr) {
+			$row[$alias] = (float) $obj->$alias;
 		}
+		$rows[(int) $obj->fk_user] = $row;
+	}
+	$db->free($res);
+	if (empty($rows)) {
+		return 0;
+	}
 
-		// IRAS: income fields round-down, deduction fields round-up (submit-employment-income-records)
-		$gross   = sghr_round_iras_income($obj->ir8a_gross);
-		$bonus   = sghr_round_iras_income($obj->bonus);
-		$comm    = sghr_round_iras_income($obj->commission);
-		$ot      = sghr_round_iras_income($obj->overtime_pay);
-		$trans   = sghr_round_iras_income($transportTotal);
-		$other   = sghr_round_iras_income($otherTotal);
-		$bik     = sghr_round_iras_income($obj->bik_value);
-		$empCpf  = sghr_round_iras_deduction($obj->employee_cpf);
-		$mbmf    = sghr_round_iras_deduction($obj->shg_mbmf);
-		$sinda   = sghr_round_iras_deduction($obj->shg_sinda);
-		$cdac    = sghr_round_iras_deduction($obj->shg_cdac);
-		$ecf     = sghr_round_iras_deduction($obj->shg_ecf);
-		$taxable = sghr_round_iras_income((float)$obj->ir8a_gross + (float)$obj->bonus + (float)$obj->commission + (float)$obj->overtime_pay + $transportTotal + $otherTotal + (float)$obj->bik_value);
-
-		// UPSERT
-		$checkSql = "SELECT rowid, status FROM ".MAIN_DB_PREFIX."sgpayroll_ais_review"
-		          . " WHERE fk_user=".(int)$obj->fk_user." AND year_of_assessment=".(int)$ya
-		          . " AND entity = ".$entity;
-		$checkRes = $db->query($checkSql);
-		$existing = ($checkRes && $db->num_rows($checkRes) > 0) ? $db->fetch_object($checkRes) : null;
-
-		if ($existing && $existing->status === 'approver_confirmed') {
-			// Do not overwrite already-confirmed rows
+	// 2) One bulk query for the allowance lines. Transport vs other is decided from the label,
+	//    so the lines are aggregated here and not with GROUP_CONCAT: that function is limited by
+	//    group_concat_max_len and a truncated 12-month list silently dropped allowances.
+	$sql = "SELECT pl.fk_user, pl.allowances_json".$fromWhere." AND pl.allowances_json IS NOT NULL";
+	$res = $db->query($sql);
+	if (!$res) {
+		dol_syslog(__FUNCTION__.' allowance query failed: '.$db->lasterror(), LOG_ERR);
+		return -1;
+	}
+	while ($obj = $db->fetch_object($res)) {
+		$fkUser = (int) $obj->fk_user;
+		if (!isset($rows[$fkUser])) {
 			continue;
 		}
-
-		$fields = "gross_salary=".(float)$gross.",";
-		$fields .= "bonus=".(float)$bonus.",";
-		$fields .= "commission=".(float)$comm.",";
-		$fields .= "overtime_pay=".(float)$ot.",";
-		$fields .= "transport_allowance=".(float)$trans.",";
-		$fields .= "other_allowances=".(float)$other.",";
-		$fields .= "employee_cpf=".(float)$empCpf.",";
-		$fields .= "mbmf=".(float)$mbmf.",";
-		$fields .= "sinda=".(float)$sinda.",";
-		$fields .= "cdac=".(float)$cdac.",";
-		$fields .= "ecf=".(float)$ecf.",";
-		$fields .= "bik_value=".(float)$bik.",";
-		$fields .= "taxable_income=".(float)$taxable;
-
-		if ($existing) {
-			$upd = "UPDATE ".MAIN_DB_PREFIX."sgpayroll_ais_review SET ".$fields.",status='draft'"
-			     . " WHERE rowid=".(int)$existing->rowid;
-			$db->query($upd);
-		} else {
-			$ins = "INSERT INTO ".MAIN_DB_PREFIX."sgpayroll_ais_review"
-				." (fk_user, year_of_assessment, gross_salary, bonus, commission, overtime_pay,"
-				." transport_allowance, other_allowances, employee_cpf, mbmf, sinda, cdac, ecf, bik_value, taxable_income, status, entity)"
-				." VALUES (".(int)$obj->fk_user.",".(int)$ya.","
-				.(float)$gross.",".(float)$bonus.",".(float)$comm.","
-				.(float)$ot.",".(float)$trans.",".(float)$other.","
-				.(float)$empCpf.",".(float)$mbmf.",".(float)$sinda.",".(float)$cdac.",".(float)$ecf.","
-				.(float)$bik.",".(float)$taxable.",'draft', ".(int)$entity.")";
-			$db->query($ins);
+		$lines = json_decode($obj->allowances_json, true);
+		if (!is_array($lines)) {
+			continue;
+		}
+		foreach ($lines as $line) {
+			if (!is_array($line)) {
+				continue;
+			}
+			$amount = (float) (isset($line['amount']) ? $line['amount'] : 0);
+			$label  = strtolower(isset($line['label']) ? (string) $line['label'] : '');
+			if (strpos($label, 'transport') !== false) {
+				$rows[$fkUser]['transport'] += $amount;
+			} else {
+				$rows[$fkUser]['other'] += $amount;
+			}
 		}
 	}
+	$db->free($res);
+
+	// 3) One preload of the existing rows: a confirmed row is never overwritten
+	$sql = "SELECT fk_user, status FROM ".MAIN_DB_PREFIX."sgpayroll_ais_review";
+	$sql .= " WHERE year_of_assessment = ".$ya." AND entity = ".$entity;
+	$sql .= " AND fk_user IN (".implode(',', array_map('intval', array_keys($rows))).")";
+	$res = $db->query($sql);
+	if (!$res) {
+		dol_syslog(__FUNCTION__.' preload query failed: '.$db->lasterror(), LOG_ERR);
+		return -1;
+	}
+	$confirmed = array();
+	while ($obj = $db->fetch_object($res)) {
+		if ($obj->status === 'approver_confirmed') {
+			$confirmed[(int) $obj->fk_user] = true;
+		}
+	}
+	$db->free($res);
+
+	// 4) One multi-row upsert per batch of employees
+	$written = 0;
+	$failed  = false;
+	$batch   = array();
+	foreach ($rows as $fkUser => $row) {
+		if (isset($confirmed[$fkUser])) {
+			continue;
+		}
+		$transport = $row['transport'];
+		$other     = $row['other'];
+		// IRAS: income fields round-down, deduction fields round-up (submit-employment-income-records)
+		$batch[] = "(".(int) $fkUser.",".$ya.","
+			.sghr_round_iras_income($row['ir8a_gross']).",".sghr_round_iras_income($row['bonus']).","
+			.sghr_round_iras_income($row['commission']).",".sghr_round_iras_income($row['overtime_pay']).","
+			.sghr_round_iras_income($transport).",".sghr_round_iras_income($other).","
+			.sghr_round_iras_deduction($row['employee_cpf']).",".sghr_round_iras_deduction($row['shg_mbmf']).","
+			.sghr_round_iras_deduction($row['shg_sinda']).",".sghr_round_iras_deduction($row['shg_cdac']).","
+			.sghr_round_iras_deduction($row['shg_ecf']).",".sghr_round_iras_income($row['bik_value']).","
+			.sghr_round_iras_income($row['ir8a_gross'] + $row['bonus'] + $row['commission'] + $row['overtime_pay'] + $transport + $other + $row['bik_value'])
+			.",'draft',".$entity.")";
+		if (count($batch) >= 500) {
+			$result = sghr_ais_upsert_batch($db, $batch);
+			if ($result < 0) {
+				$failed = true;
+			} else {
+				$written += $result;
+			}
+			$batch = array();
+		}
+	}
+	if (!empty($batch)) {
+		$result = sghr_ais_upsert_batch($db, $batch);
+		if ($result < 0) {
+			$failed = true;
+		} else {
+			$written += $result;
+		}
+	}
+
+	return $failed ? -1 : $written;
+}
+
+/**
+ * One multi-row upsert of AIS review rows (called by sgpayroll_rebuild_ais_rows).
+ * Only computed columns are written: manual columns of an existing row (director_fees,
+ * gratuity, notes, reviewers, dates) are left untouched.
+ *
+ * @param  DoliDB $db      Database handler
+ * @param  array  $values  Value tuples "(…)" built from cast values only
+ * @return int             Number of tuples sent, -1 on SQL error
+ */
+function sghr_ais_upsert_batch($db, $values)
+{
+	$updated = array();
+	$computed = array('gross_salary', 'bonus', 'commission', 'overtime_pay', 'transport_allowance', 'other_allowances',
+		'employee_cpf', 'mbmf', 'sinda', 'cdac', 'ecf', 'bik_value', 'taxable_income');
+	foreach ($computed as $column) {
+		$updated[] = $column."=VALUES(".$column.")";
+	}
+	// A row confirmed after the preload keeps its confirmed status
+	$updated[] = "status = IF(status = 'approver_confirmed', status, 'draft')";
+
+	$sql = "INSERT INTO ".MAIN_DB_PREFIX."sgpayroll_ais_review"
+		." (fk_user, year_of_assessment, gross_salary, bonus, commission, overtime_pay,"
+		." transport_allowance, other_allowances, employee_cpf, mbmf, sinda, cdac, ecf, bik_value, taxable_income, status, entity)"
+		." VALUES ".implode(',', $values)
+		." ON DUPLICATE KEY UPDATE ".implode(', ', $updated);
+
+	if ($db->query($sql)) {
+		return count($values);
+	}
+	dol_syslog(__FUNCTION__.' upsert failed: '.$db->lasterror(), LOG_ERR);
+	return -1;
 }
 
 /**
@@ -413,6 +533,34 @@ function sgpayroll_format_employee_name($firstname, $lastname)
 		return trim($f.' '.$l);
 	}
 	return trim($l.' '.$f);
+}
+
+/**
+ * Turn a person's name into a safe part of a file name.
+ * The name is user-entered data that ends in a vault path or in the Content-Disposition header of a
+ * download: control characters (a CR / LF would break the header) are replaced by a space, the core
+ * sanitiser removes accents, path separators, quotes and "..", space runs become underscores and the
+ * part is capped in bytes on a character boundary so the whole file name stays below the 255-byte
+ * limit of common file systems. For a name under the cap the result keeps the historical
+ * "Lastname_Firstname" spelling, so already archived files keep their name.
+ *
+ * @param  string  $name      Raw name
+ * @param  int     $maxBytes  Maximum length of the returned part in bytes (capped at 200)
+ * @return string             Safe file-name part ('' when the name is empty)
+ */
+function sghr_name_for_file($name, $maxBytes = 150)
+{
+	$v = preg_replace('/[\x00-\x1F\x7F]+/', ' ', (string) $name);
+	$v = (string) preg_replace('/\s+/', '_', dol_sanitizeFileName($v, '_', 1, 1));
+	$len = max(1, min((int) $maxBytes, 200));
+	if (strlen($v) > $len) {
+		// Byte clip, then step back over a multi-byte character the clip may have cut
+		$v = substr($v, 0, $len);
+		for ($i = 0; $i < 3 && $v !== '' && preg_match('//u', $v) !== 1; $i++) {
+			$v = substr($v, 0, -1);
+		}
+	}
+	return $v;
 }
 
 /**
@@ -752,7 +900,8 @@ function sgpayroll_send_payslip_email($db, $payLine, $empUser, $langs, $conf)
 		);
 		$sendOk = $mail->sendfile();
 		if ($sendOk) {
-			dol_syslog('sgpayroll_send_payslip_email: sent to '.$empUser->email.' for '.$periodLbl, LOG_INFO);
+			// Log the employee id only: the recipient address is personal data and never belongs in the syslog
+			dol_syslog('sgpayroll_send_payslip_email: sent to employee '.(int) $empUser->id.' for '.$periodLbl, LOG_INFO);
 			// Log in email history
 			$sql = "INSERT INTO ".MAIN_DB_PREFIX."sgpayroll_email_log";
 			$sql .= " (fk_user, pay_year, pay_month, email_to, date_sent, pdf_attached, entity)";
@@ -785,17 +934,737 @@ function verifyToken($token)
 
 /**
  * Neutralise CSV/spreadsheet formula injection in exported cell values.
- * Prefixes values starting with = + - @ or a control char with a single quote
- * and flattens embedded tabs/newlines. Apply to free-text fields (names,
- * labels) only — never to numeric amount columns.
+ * Prefixes values starting with = + - @ or a control char with a single quote,
+ * drops every other control character (NUL, ESC, DEL, ...) wherever it stands and
+ * flattens embedded tabs/newlines. Apply to free-text fields (names, labels)
+ * only — never to numeric amount columns.
+ *
+ * @param  string $value  Raw cell value
+ * @return string          Value safe to write in a CSV cell
  */
 function sgpayroll_csv_safe($value)
 {
 	$v = (string)$value;
+	if ($v === '') return $v;
+	// Control characters kept inside a quoted cell can truncate or alter the record in the
+	// receiving tool. TAB / CR / LF are kept here: a leading one is a formula trigger below
+	// and all of them are flattened to a space at the end.
+	$v = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '', $v);
 	if ($v === '') return $v;
 	$first = $v[0];
 	if ($first === '=' || $first === '+' || $first === '-' || $first === '@' || $first === "\t" || $first === "\r" || $first === "\n") {
 		$v = "'".$v;
 	}
 	return str_replace(array("\t", "\r", "\n"), ' ', $v);
+}
+
+/*
+ * ─────────────────────────────────────────────────────────────────────────────
+ * Access scope — 3 levels on two axes (查看 / 编辑·审批), per business domain.
+ *
+ *   action axis : 'view' 查看 | 'edit' 编辑·审批
+ *   scope  axis : 'own' 本人       — needs a self-service right
+ *                                      (payroll->read_own, claims->submit, leave->apply)
+ *                 'sub' 本人+下属   — payroll: …->read_team (view) / …->approve_team (edit)
+ *                                    claims / leave: …->approve_team (view + edit)
+ *                 'all' 全部        — needs …->read (view) / …->approve (edit)
+ *
+ * The employee-directory rights (employee->read / write) never open payroll, claims
+ * or leave data: each of the three domains is opened only by its own rights.
+ *
+ * Self-service is NEVER implicit: a user holding no sghr right gets '' (no access),
+ * so the module and every one of its pages stay closed to them.
+ *
+ * Rules enforced by the helpers below:
+ *   - an anonymous user (id = 0) gets nothing;
+ *   - 'own' NEVER grants edit/approve (no self-approval);
+ *   - 'sub' edit never covers the user's own records;
+ *   - every list/card/export page must call a *_restrict_sql() / sghr_can_view_*()
+ *     helper server-side — never rely on menu/UI masking.
+ * ─────────────────────────────────────────────────────────────────────────────
+ */
+
+/**
+ * Rights that open each scope level, per business domain.
+ *
+ * @param  string $domain 'payroll' | 'claims' | 'leave'
+ * @return array          [action][scope] => list of rights written 'level->perm'
+ *                        (empty list = nobody), empty array for an unknown domain
+ */
+function sghr_scope_rights($domain)
+{
+	$maps = array(
+		'payroll' => array(
+			'view' => array(
+				'all' => array('payroll->read', 'payroll->approve'),
+				'sub' => array('payroll->read_team', 'payroll->approve_team'),
+				'own' => array('payroll->read_own'),
+			),
+			'edit' => array(
+				'all' => array('payroll->approve'),
+				'sub' => array('payroll->approve_team'),
+				'own' => array(),
+			),
+		),
+		'claims' => array(
+			'view' => array(
+				'all' => array('claims->read', 'claims->approve'),
+				'sub' => array('claims->approve_team'),
+				'own' => array('claims->submit'),
+			),
+			'edit' => array(
+				'all' => array('claims->approve'),
+				'sub' => array('claims->approve_team'),
+				'own' => array(),
+			),
+		),
+		'leave' => array(
+			'view' => array(
+				'all' => array('leave->read', 'leave->approve'),
+				'sub' => array('leave->approve_team'),
+				'own' => array('leave->apply'),
+			),
+			'edit' => array(
+				'all' => array('leave->approve'),
+				'sub' => array('leave->approve_team'),
+				'own' => array(),
+			),
+		),
+	);
+	return isset($maps[$domain]) ? $maps[$domain] : array();
+}
+
+/**
+ * Does the user hold an sghr right, written 'level->perm' (e.g. 'payroll->read')?
+ *
+ * @param  User   $user Current user
+ * @param  string $perm 'level->perm' inside the sghr rights family
+ * @return bool         false for an anonymous user or a malformed $perm
+ */
+function sghr_user_has_right($user, $perm)
+{
+	if (empty($user) || empty($user->id)) return false;
+	$parts = explode('->', (string) $perm);
+	if (count($parts) !== 2) return false;
+	return (bool) $user->hasRight('sghr', $parts[0], $parts[1]);
+}
+
+/**
+ * Does the user hold at least one of the given sghr rights?
+ *
+ * @param  User     $user  Current user
+ * @param  string[] $perms List of rights written 'level->perm'
+ * @return bool
+ */
+function sghr_user_has_any_right($user, $perms)
+{
+	foreach ((array) $perms as $perm) {
+		if (sghr_user_has_right($user, $perm)) return true;
+	}
+	return false;
+}
+
+/**
+ * Return the ids of every user reporting to $userId, directly or through the
+ * hierarchy. Both supervisor sources are merged: core llx_user.fk_user and the
+ * module's llx_sgpayroll_employee.fk_supervisor.
+ *
+ * One batched query per hierarchy level (no per-row query), entity-filtered,
+ * cycle-safe and bounded.
+ *
+ * @param  DoliDB $db     Database handler
+ * @param  int    $userId Manager user id
+ * @return int[]          Subordinate user ids (never contains $userId)
+ */
+function sghr_get_subordinate_ids($db, $userId)
+{
+	global $conf;
+
+	$userId = (int) $userId;
+	if ($userId <= 0 || empty($conf)) return array();
+
+	$entity = (int) $conf->entity;
+
+	static $cache = array();
+	$cacheKey = $userId.'|'.$entity;
+	if (isset($cache[$cacheKey])) return $cache[$cacheKey];
+
+	$found    = array();
+	$seen     = array($userId => 1);
+	$frontier = array($userId);
+
+	// Bounded breadth-first walk: 10 levels is far beyond any real org chart.
+	for ($level = 0; $level < 10 && !empty($frontier); $level++) {
+		$inList = array();
+		foreach ($frontier as $id) $inList[] = (int) $id;
+		$inList = implode(',', $inList);
+
+		$next = array();
+
+		// Users visible in the current entity (same rule as every user read of the module:
+		// in transverse mode all users sit in entity 1, a plain "current entity" would find nobody)
+		$sql = "SELECT u.rowid AS fk_user FROM ".MAIN_DB_PREFIX."user u";
+		$sql .= " WHERE u.fk_user IN (".$inList.") AND u.entity IN (".getEntity('user').")";
+		$res = $db->query($sql);
+		while ($res && ($o = $db->fetch_object($res))) {
+			$id = (int) $o->fk_user;
+			if ($id > 0 && !isset($seen[$id])) {
+				$seen[$id] = 1;
+				$found[$id] = $id;
+				$next[] = $id;
+			}
+		}
+		if ($res) $db->free($res);
+
+		$sql = "SELECT e.fk_user FROM ".MAIN_DB_PREFIX."sgpayroll_employee e";
+		$sql .= " WHERE e.fk_supervisor IN (".$inList.") AND e.entity = ".$entity;
+		$res = $db->query($sql);
+		while ($res && ($o = $db->fetch_object($res))) {
+			$id = (int) $o->fk_user;
+			if ($id > 0 && !isset($seen[$id])) {
+				$seen[$id] = 1;
+				$found[$id] = $id;
+				$next[] = $id;
+			}
+		}
+		if ($res) $db->free($res);
+
+		$frontier = $next;
+	}
+
+	$cache[$cacheKey] = array_values($found);
+	return $cache[$cacheKey];
+}
+
+/**
+ * Does a user id belong to a user visible in the current entity?
+ *
+ * Needed on top of every scope test: company-wide rights ("all") say nothing
+ * about the entity, while core User::fetch() has no entity filter, so a
+ * request-supplied id could otherwise point to a user of another company.
+ * The complete id set of the entity is loaded with ONE query per request and
+ * then only looked up in memory, so it is safe to call inside list loops.
+ * Fails closed: unknown id, no database or a failed query all return false.
+ *
+ * @param  DoliDB $db      Database handler
+ * @param  int    $userId  User id to test
+ * @return bool             True when the user exists and is in the entity scope
+ */
+function sghr_user_is_in_entity_scope($db, $userId)
+{
+	global $conf;
+
+	$userId = (int) $userId;
+	if ($userId <= 0 || !is_object($db) || !is_object($conf)) return false;
+
+	$cacheKey = (string) $conf->entity;
+	static $cache = array();
+	if (!array_key_exists($cacheKey, $cache)) {
+		$cache[$cacheKey] = array();
+		$sql = "SELECT rowid FROM ".MAIN_DB_PREFIX."user";
+		$sql .= " WHERE entity IN (".getEntity('user').")";
+		$res = $db->query($sql);
+		if ($res) {
+			while (($obj = $db->fetch_object($res)) != null) {
+				$cache[$cacheKey][(int) $obj->rowid] = true;
+			}
+			$db->free($res);
+		}
+	}
+
+	return !empty($cache[$cacheKey][$userId]);
+}
+
+/**
+ * Resolve the data scope of a user for one domain and one action.
+ *
+ * @param  DoliDB  $db      Database handler
+ * @param  User    $user    Current user
+ * @param  string  $domain  'payroll' | 'claims' | 'leave'
+ * @param  string  $action  'view' or 'edit'
+ * @return string           'all' | 'sub' | 'own' | '' (no access at all).
+ *                          For 'edit', 'own' is never returned: nobody may
+ *                          edit/approve their own record through a team or
+ *                          self-service right. 'sub' on 'view' also covers the
+ *                          user's own records; on 'edit' it never does.
+ */
+function sghr_get_scope($db, $user, $domain, $action = 'view')
+{
+	if (empty($user) || !is_object($user) || empty($user->id)) return '';
+
+	$map = sghr_scope_rights($domain);
+	if (!isset($map[$action])) return '';
+
+	if (!empty($user->admin)) return 'all';
+	if (sghr_user_has_any_right($user, $map[$action]['all'])) return 'all';
+	if (!empty($map[$action]['sub']) && sghr_user_has_any_right($user, $map[$action]['sub'])) return 'sub';
+	if (sghr_user_has_any_right($user, $map[$action]['own'])) return 'own';
+
+	return '';
+}
+
+/**
+ * Resolve the payroll scope of a user (payslips, IR8A / AIS rows).
+ * Wrapper of sghr_get_scope() kept for backward compatibility.
+ *
+ * @param  DoliDB  $db     Database handler
+ * @param  User    $user   Current user
+ * @param  string  $action 'view' or 'edit'
+ * @return string          'all' | 'sub' | 'own' | ''
+ */
+function sghr_get_payroll_scope($db, $user, $action = 'view')
+{
+	return sghr_get_scope($db, $user, 'payroll', $action);
+}
+
+/**
+ * May a self-service user open the portal / their own records at all?
+ * True as soon as one self-service or payroll view right is held. Without
+ * such a right a logged-in user has no access to the module.
+ *
+ * @param  DoliDB $db   Database handler
+ * @param  User   $user Current user
+ * @return bool
+ */
+function sghr_has_selfservice_access($db, $user)
+{
+	if (empty($user) || !is_object($user) || empty($user->id)) return false;
+	if (!empty($user->admin)) return true;
+	if (sghr_get_payroll_scope($db, $user, 'view') !== '') return true;
+
+	return sghr_user_has_any_right($user, array(
+		'employee->self_write',
+		'claims->submit', 'claims->approve_team',
+		'leave->apply', 'leave->approve_team',
+	));
+}
+
+/**
+ * May the user read the records owned by $targetUserId in a domain?
+ *
+ * @param  DoliDB  $db            Database handler
+ * @param  User    $user          Current user
+ * @param  string  $domain        'payroll' | 'claims' | 'leave'
+ * @param  int     $targetUserId  Owner of the record (fails closed when <= 0)
+ * @return bool                   False when the target is not a user of the entity
+ */
+function sghr_can_view_user($db, $user, $domain, $targetUserId)
+{
+	$targetUserId = (int) $targetUserId;
+	if ($targetUserId <= 0) return false;
+
+	$scope = sghr_get_scope($db, $user, $domain, 'view');
+	if ($scope === '') return false;
+	if ($scope === 'all') return sghr_user_is_in_entity_scope($db, $targetUserId);
+	if ($targetUserId === (int) $user->id) return true;
+	if ($scope !== 'sub') return false;
+
+	return in_array($targetUserId, sghr_get_subordinate_ids($db, $user->id), true);
+}
+
+/**
+ * May the user edit/approve the records owned by $targetUserId in a domain?
+ * Team scope never covers the user's own records (no self-approval).
+ *
+ * @param  DoliDB  $db            Database handler
+ * @param  User    $user          Current user
+ * @param  string  $domain        'payroll' | 'claims' | 'leave'
+ * @param  int     $targetUserId  Owner of the record (fails closed when <= 0)
+ * @return bool                   False when the target is not a user of the entity
+ */
+function sghr_can_edit_user($db, $user, $domain, $targetUserId)
+{
+	$targetUserId = (int) $targetUserId;
+	if ($targetUserId <= 0) return false;
+
+	$scope = sghr_get_scope($db, $user, $domain, 'edit');
+	if ($scope === '') return false;
+	if ($scope === 'all') return sghr_user_is_in_entity_scope($db, $targetUserId);
+	if ($targetUserId === (int) $user->id) return false;
+
+	return in_array($targetUserId, sghr_get_subordinate_ids($db, $user->id), true);
+}
+
+/**
+ * May $user read the payroll data of $targetUserId? (wrapper of sghr_can_view_user)
+ *
+ * @param  DoliDB $db            Database handler
+ * @param  User   $user          Current user
+ * @param  int    $targetUserId  Owner of the record
+ * @return bool
+ */
+function sghr_can_view_payroll_user($db, $user, $targetUserId)
+{
+	return sghr_can_view_user($db, $user, 'payroll', $targetUserId);
+}
+
+/**
+ * May $user edit/approve the payroll data of $targetUserId? (wrapper of sghr_can_edit_user)
+ *
+ * @param  DoliDB $db            Database handler
+ * @param  User   $user          Current user
+ * @param  int    $targetUserId  Owner of the record
+ * @return bool
+ */
+function sghr_can_edit_payroll_user($db, $user, $targetUserId)
+{
+	return sghr_can_edit_user($db, $user, 'payroll', $targetUserId);
+}
+
+/**
+ * May the user read / change a payroll-named record of the legacy document vault (llx_docsemployes,
+ * pages employeedocs/)? Same rule as sghr_can_view_payroll_user() / sghr_can_edit_payroll_user() for a
+ * record filed for an employee. A record without employee (fk_user empty) is company payroll data:
+ * sghr_can_*_user() fail closed on an empty target, so only a company-wide payroll scope reaches it.
+ *
+ * @param  DoliDB $db           Database handler
+ * @param  User   $user         Current user
+ * @param  int    $targetUserId Employee of the record (0 when the record has none)
+ * @param  string $action       'view' or 'edit'
+ * @return bool
+ */
+function sghr_can_access_legacy_payroll_document($db, $user, $targetUserId, $action = 'view')
+{
+	$targetUserId = (int) $targetUserId;
+	if ($targetUserId > 0) {
+		return ($action === 'edit')
+			? sghr_can_edit_payroll_user($db, $user, $targetUserId)
+			: sghr_can_view_payroll_user($db, $user, $targetUserId);
+	}
+
+	return sghr_get_payroll_scope($db, $user, ($action === 'edit') ? 'edit' : 'view') === 'all';
+}
+
+/**
+ * May $user see ONE payroll line (payslip / AIS row), taking its status into account?
+ * A line still in 'draft' is work in progress: only company-wide payroll viewers
+ * and whoever may edit/approve that owner's payroll may see it. A plain employee
+ * only ever sees finalised (approved / paid) lines — including their own.
+ *
+ * @param  DoliDB  $db            Database handler
+ * @param  User    $user          Current user
+ * @param  int     $targetUserId  Owner of the line
+ * @param  string  $status        Line status ('draft', 'approved', 'paid', …)
+ * @return bool
+ */
+function sghr_can_view_payroll_line($db, $user, $targetUserId, $status)
+{
+	if (!sghr_can_view_payroll_user($db, $user, $targetUserId)) return false;
+	if ((string) $status !== 'draft') return true;
+
+	return sghr_get_payroll_scope($db, $user, 'view') === 'all'
+		|| sghr_can_edit_payroll_user($db, $user, $targetUserId);
+}
+
+/**
+ * Allowed owner ids for a list query.
+ *
+ * @param  DoliDB   $db      Database handler
+ * @param  User     $user    Current user
+ * @param  string   $domain  'payroll' | 'claims' | 'leave'
+ * @param  string   $action  'view' or 'edit'
+ * @return array|null        int[] of allowed user ids, or null meaning "no
+ *                          restriction" (scope 'all'). An empty array means
+ *                          "nothing visible".
+ */
+function sghr_allowed_userids($db, $user, $domain, $action = 'view')
+{
+	$scope = sghr_get_scope($db, $user, $domain, $action);
+	if ($scope === 'all') return null;
+	if ($scope === 'sub') {
+		$ids = sghr_get_subordinate_ids($db, $user->id);
+		if ($action !== 'edit') $ids[] = (int) $user->id;
+		return $ids;
+	}
+	if ($scope === 'own') return array((int) $user->id);
+	return array();
+}
+
+/**
+ * Allowed owner ids for a payroll list query (wrapper of sghr_allowed_userids).
+ *
+ * @param  DoliDB  $db      Database handler
+ * @param  User    $user    Current user
+ * @param  string  $action  'view' or 'edit'
+ * @return array|null       int[] of allowed user ids, or null = no restriction
+ */
+function sghr_payroll_allowed_userids($db, $user, $action = 'view')
+{
+	return sghr_allowed_userids($db, $user, 'payroll', $action);
+}
+
+/**
+ * Build the SQL restriction to append to a list query. Fails closed: an unknown
+ * field name or an empty scope yields " AND 1 = 0".
+ *
+ * @param  DoliDB  $db      Database handler
+ * @param  User    $user    Current user
+ * @param  string  $domain  'payroll' | 'claims' | 'leave'
+ * @param  string  $action  'view' or 'edit'
+ * @param  string  $field   Fully qualified owner column, e.g. 'pl.fk_user'
+ * @return string           SQL fragment starting with " AND ", or '' when the
+ *                         user has company-wide access
+ */
+function sghr_restrict_sql($db, $user, $domain, $action, $field)
+{
+	if (!preg_match('/^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)?$/', (string) $field)) return ' AND 1 = 0';
+
+	$ids = sghr_allowed_userids($db, $user, $domain, $action);
+	if ($ids === null) return '';
+	if (empty($ids)) return ' AND 1 = 0';
+
+	return " AND ".$field." IN (".implode(',', array_map('intval', $ids)).")";
+}
+
+/**
+ * Build the SQL restriction for a payroll list (wrapper of sghr_restrict_sql).
+ *
+ * @param  DoliDB  $db     Database handler
+ * @param  User    $user   Current user
+ * @param  string  $action 'view' or 'edit'
+ * @param  string  $field  Fully qualified owner column, e.g. 'pl.fk_user'
+ * @return string          SQL fragment starting with " AND ", or '' when the
+ *                        user has company-wide access
+ */
+function sghr_payroll_restrict_sql($db, $user, $action, $field)
+{
+	return sghr_restrict_sql($db, $user, 'payroll', $action, $field);
+}
+
+/**
+ * SQL fragment hiding payroll lines still in 'draft' from whoever may only see
+ * finalised lines. Company-wide payroll viewers see everything. A team approver
+ * keeps seeing the drafts of the subordinates whose payroll they may process.
+ *
+ * @param  DoliDB  $db          Database handler
+ * @param  User    $user        Current user
+ * @param  string  $ownerField  Fully qualified owner column, e.g. 'pl.fk_user'
+ * @param  string  $statusField Fully qualified status column, e.g. 'pl.status'
+ * @return string               SQL fragment starting with " AND ", or '' when
+ *                             nothing has to be hidden (fails closed)
+ */
+function sghr_payroll_hide_draft_sql($db, $user, $ownerField, $statusField)
+{
+	$fieldRx = '/^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)?$/';
+	if (!preg_match($fieldRx, (string) $ownerField) || !preg_match($fieldRx, (string) $statusField)) return ' AND 1 = 0';
+
+	$scope = sghr_get_payroll_scope($db, $user, 'view');
+	if ($scope === '') return ' AND 1 = 0';
+	if ($scope === 'all') return '';
+
+	$notDraft = '('.$statusField.' IS NULL OR '.$statusField." <> 'draft')";
+	$editable = sghr_payroll_allowed_userids($db, $user, 'edit');
+	if ($editable === null) return '';
+	if (empty($editable)) return ' AND '.$notDraft;
+
+	return ' AND ('.$notDraft.' OR '.$ownerField.' IN ('.implode(',', array_map('intval', $editable)).'))';
+}
+
+/**
+ * May the user open the documents of an employee? HR / document rights cover
+ * everybody; a self-service user only reaches their own documents.
+ *
+ * This is the gate of the vault page only. The archived payslips / IR8A it may
+ * contain are payroll data: they additionally follow the payroll scope
+ * (sghr_can_view_payroll_user / sghr_can_edit_payroll_user, see
+ * sghr_is_payroll_document()).
+ *
+ * @param  DoliDB $db     Database handler
+ * @param  User   $user   Current user
+ * @param  int    $fkUser Employee user id
+ * @return bool
+ */
+function sghr_can_view_employee_documents($db, $user, $fkUser)
+{
+	if (empty($user) || !is_object($user) || empty($user->id)) return false;
+	if (!empty($user->admin)) return true;
+	if (sghr_user_has_any_right($user, array('employee->read', 'employee->write', 'docs->read', 'docs->write'))) return true;
+
+	return ((int) $fkUser === (int) $user->id) && sghr_has_selfservice_access($db, $user);
+}
+
+/**
+ * Is a vault record a payroll document, i.e. an archived payslip or IR8A?
+ *
+ * Those files are payroll data: reading them follows the payroll scope over the
+ * employee (sghr_can_view_payroll_user), never the HR / document rights alone.
+ * The type is not trusted by itself, because older versions filed IR8A files
+ * under OTHER: the archive also names its files "Payslip_…" / "IR8A_…" and its
+ * labels "Payslip …" / "IR8A …", so a record matching one of them is treated as
+ * payroll data too. No database access: safe inside list loops.
+ *
+ * @param  string $docType  llx_sgpayroll_documents.doc_type
+ * @param  string $filePath llx_sgpayroll_documents.file_path
+ * @param  string $docLabel llx_sgpayroll_documents.doc_label
+ * @return bool             True for a payroll document
+ */
+function sghr_is_payroll_document($docType, $filePath, $docLabel)
+{
+	$docType = strtoupper(trim((string) $docType));
+	if ($docType === 'PAYSLIP' || $docType === 'IR8A') return true;
+
+	$fileBase = basename(str_replace('\\', '/', trim((string) $filePath)));
+	$label = trim((string) $docLabel);
+
+	return (bool) preg_match('/^(Payslip|IR8A)_/', $fileBase) || (bool) preg_match('/^(Payslip|IR8A)(\s|$)/', $label);
+}
+
+/**
+ * SQL fragment hiding the payroll documents (archived payslips / IR8A) of a
+ * vault query, with the same criteria as sghr_is_payroll_document(). The caller
+ * must still apply sghr_is_payroll_document() on each fetched row (second line
+ * of defence). LOCATE() is used instead of LIKE so the underscore of the
+ * archive file names is never a wildcard.
+ *
+ * @param  string $prefix Table alias followed by a dot ('d.'), or '' for unqualified columns
+ * @return string         SQL fragment starting with " AND " (fails closed)
+ */
+function sghr_payroll_document_sql_exclude($prefix = '')
+{
+	if ($prefix !== '' && !preg_match('/^[a-zA-Z_][a-zA-Z0-9_]*\.$/', $prefix)) return ' AND 1 = 0';
+
+	$file = 'COALESCE('.$prefix.'file_path, \'\')';
+	$label = 'COALESCE('.$prefix.'doc_label, \'\')';
+
+	return ' AND '.$prefix."doc_type NOT IN ('PAYSLIP','IR8A')"
+		.' AND LOCATE(\'/Payslip_\', '.$file.') = 0'
+		.' AND LOCATE(\'/IR8A_\', '.$file.') = 0'
+		.' AND '.$label." NOT LIKE 'Payslip %'"
+		.' AND '.$label." NOT LIKE 'IR8A %'";
+}
+
+/**
+ * Is a record of the legacy document vault (llx_docsemployes, pages employeedocs/) a payroll
+ * document, i.e. a payslip or an IR8A filed there by hand?
+ *
+ * The payroll archive itself only writes into llx_sgpayroll_documents (sghr_is_payroll_document()).
+ * The legacy vault files documents under a free type name, so the recognition is by name: the
+ * document number, the name of its type, or the stored file names (given as one string) naming a
+ * payslip / an IR8A. Such a record is payroll data too: reading it follows the payroll view scope
+ * over the employee (sghr_can_view_payroll_user), changing or deleting it the payroll edit scope
+ * (sghr_can_edit_payroll_user). A record named otherwise (another wording, another language) is
+ * not recognised. No database access: safe inside list loops.
+ *
+ * @param  string $number    llx_docsemployes.number
+ * @param  string $typeName  Name of the document type (llx_type_document.name), '' when unknown
+ * @param  string $fileNames Stored file names of the record as one string ('' when not looked up)
+ * @return bool
+ */
+function sghr_is_legacy_payroll_document($number, $typeName, $fileNames = '')
+{
+	foreach (array($number, $typeName, $fileNames) as $value) {
+		$value = strtolower(trim((string) $value));
+		if ($value !== '' && (strpos($value, 'payslip') !== false || strpos($value, 'ir8a') !== false)) return true;
+	}
+
+	return false;
+}
+
+/**
+ * SQL twin of sghr_is_legacy_payroll_document() for a list query on llx_docsemployes (queried
+ * without table alias): the document number or the name of its type names a payslip / an IR8A.
+ * The stored file names are not recorded in the base: the card of a record checks them itself.
+ *
+ * @return string SQL boolean expression (never empty)
+ */
+function sghr_legacy_payroll_document_sql()
+{
+	$doc = MAIN_DB_PREFIX.'docsemployes';
+	$number = 'LOWER(COALESCE('.$doc.".number, ''))";
+	$typeName = "LOWER(COALESCE(sghr_type.name, ''))";
+
+	return '('.$number." LIKE '%payslip%'"
+		.' OR '.$number." LIKE '%ir8a%'"
+		.' OR EXISTS (SELECT 1 FROM '.MAIN_DB_PREFIX.'type_document sghr_type WHERE sghr_type.rowid = '.$doc.'.fk_type_document'
+		.' AND ('.$typeName." LIKE '%payslip%' OR ".$typeName." LIKE '%ir8a%')))";
+}
+
+/**
+ * SQL fragment hiding, in a query on llx_docsemployes (no table alias), the payroll documents of
+ * the employees outside the payroll view scope of the user: document rights alone never open
+ * payslips / IR8A (same rule as the document vault of documents_list.php). Append it to the
+ * filter given to EmployeeDocs::fetchAll(); fails closed when the scope cannot be resolved.
+ *
+ * @param  DoliDB $db   Database handler
+ * @param  User   $user Current user
+ * @return string       SQL fragment starting with " AND ", or '' when the user may read the
+ *                     payroll documents of every employee (company-wide payroll right, administrator)
+ */
+function sghr_legacy_payroll_document_hide_sql($db, $user)
+{
+	$ids = sghr_payroll_allowed_userids($db, $user, 'view');
+	if ($ids === null) return '';
+	// No payroll view scope at all: every payroll-named record is hidden, whatever its owner (a record
+	// without employee would otherwise pass "NOT IN (0)"; the card refuses such a record anyway)
+	if (empty($ids)) return ' AND NOT '.sghr_legacy_payroll_document_sql();
+
+	return ' AND NOT ('.sghr_legacy_payroll_document_sql()
+		.' AND COALESCE(fk_user, 0) NOT IN ('.implode(',', array_map('intval', $ids)).'))';
+}
+
+/**
+ * Data directory of a legacy module merged into sghr ('docsemployes' or 'recrutement').
+ * Files stay in their historical physical directory even when the old standalone module
+ * is not the one enabling the feature any more (modSghr does not create $conf->docsemployes
+ * or $conf->recrutement: reading "->enabled" on them yields a warning and a forbidden page,
+ * and the upload path collapses to a relative path).
+ *
+ * @param  string $legacyModule Legacy module directory name (lowercase)
+ * @param  int    $entity       Entity for the per-entity layout (multidir_output[$entity]); 0 = shared dir_output layout
+ * @return string               Absolute path without trailing slash
+ */
+function sghr_legacy_data_dir($legacyModule, $entity = 0)
+{
+	global $conf;
+
+	$legacyModule = preg_replace('/[^a-z0-9_]/', '', strtolower((string) $legacyModule));
+	$entity = (int) $entity;
+
+	// The old standalone module is still enabled: use exactly what the core computed for it
+	if (isset($conf->$legacyModule) && is_object($conf->$legacyModule)) {
+		$legacyConf = $conf->$legacyModule;
+		if ($entity > 0 && isset($legacyConf->multidir_output[$entity])) {
+			return rtrim($legacyConf->multidir_output[$entity], '/');
+		}
+		if (!empty($legacyConf->dir_output)) {
+			return rtrim($legacyConf->dir_output, '/');
+		}
+	}
+
+	// Same layout as Conf::setValues(): DOL_DATA_ROOT[/entity]/module
+	$root = DOL_DATA_ROOT;
+	if (isModEnabled('multicompany') && !empty($conf->entity) && (int) $conf->entity > 1) {
+		$root .= '/'.(int) $conf->entity;
+	}
+
+	return $root.'/'.$legacyModule;
+}
+
+/**
+ * Keep a redirect target on this site (defeats open redirects through backtopage-like request parameters).
+ * Accepted: a path relative to the current directory ("card.php?id=3") or rooted on the site ("/sghr/x.php").
+ * Refused: any scheme (http:, javascript:, mailto: …), a host ("//evil.example", "user@evil.example"), a port,
+ * a ":" inside the path, control characters, and HTML entities a browser could decode into a scheme.
+ * A value like "evil.example/x" has no host part: it is treated as a relative path and stays on this site.
+ *
+ * @param  string $url     Candidate URL taken from a request parameter
+ * @param  string $default Fallback URL used when the candidate is refused (e.g. 'card.php')
+ * @return string          URL safe for header('Location: …')
+ */
+function sghr_local_url($url, $default)
+{
+	$url = trim((string) $url);
+	if ($url === '' || preg_match('/[\x00-\x1f\x7f]/', $url) || preg_match('~^[^/?#]*@~', $url) || stripos($url, '&#') !== false || stripos($url, '&colon') !== false) {
+		return $default;
+	}
+	$parts = parse_url($url);
+	if ($parts === false || isset($parts['scheme']) || isset($parts['host']) || isset($parts['user']) || isset($parts['pass']) || isset($parts['port'])) {
+		return $default;
+	}
+	// A ":" inside the path is never needed for a local script ("javascript:…" after entity decoding)
+	if (isset($parts['path']) && strpos($parts['path'], ':') !== false) {
+		return $default;
+	}
+
+	return $url;
 }

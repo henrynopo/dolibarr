@@ -15,7 +15,9 @@ if (!$res) die('Cannot load main.inc.php');
 
 dol_include_once('sghr/lib/sghr.lib.php');
 if (!isModEnabled('sghr'))                              accessforbidden('Module not enabled');
-if (!$user->hasRight('sghr', 'export', 'iras'))         accessforbidden();
+// Full AIS batch = every employee of the company: internal IRAS export right holders only.
+if (empty($user->id) || $user->socid > 0) accessforbidden();
+if (!$user->admin && !$user->hasRight('sghr', 'export', 'iras')) accessforbidden();
 
 dol_syslog('sghr/export/iras_ir8a_export.php called by user '.$user->id, LOG_INFO);
 
@@ -28,7 +30,7 @@ $companyName = $mysoc->name;
 $sql  = "SELECT ar.*, e.nric_fin, e.id_type, e.dob, e.cessation_date,";
 $sql .= " u.lastname, u.firstname, u.address, u.zip, u.town, u.rowid AS user_id";
 $sql .= " FROM ".MAIN_DB_PREFIX."sgpayroll_ais_review ar";
-$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = ar.fk_user";
+$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = ar.fk_user AND u.entity IN (".getEntity('user').")";
 $sql .= " LEFT JOIN  ".MAIN_DB_PREFIX."sgpayroll_employee e ON e.fk_user = ar.fk_user AND e.entity = ar.entity";
 $sql .= " WHERE ar.year_of_assessment = ".(int)$ya." AND ar.entity = ".(int)$conf->entity;
 $sql .= " AND ar.status = 'approver_confirmed'";
@@ -159,6 +161,7 @@ dol_syslog('sgpayroll IR8A XML generated: '.count($rows).' records YA='.$ya, LOG
 $filename = 'IR8A_YA'.$ya.'_'.date('Ymd_His').'.xml';
 header('Content-Type: application/xml; charset=UTF-8');
 header('Content-Disposition: attachment; filename="'.$filename.'"');
+header('X-Content-Type-Options: nosniff');
 header('Content-Length: '.strlen($xml));
 echo $xml;
 $db->close();

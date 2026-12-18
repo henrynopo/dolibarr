@@ -45,5 +45,5 @@ function get_status_appreciation(input) {
     	$('.appreciationdetail').removeClass('greenbg');
         $('.appreciationdetail').addClass('redbg');
     }
-    $('.appreciationdetail').html($status);
+    $('.appreciationdetail').text($status);
 }

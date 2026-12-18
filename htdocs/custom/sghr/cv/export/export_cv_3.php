@@ -1,4 +1,5 @@
 <?php
+if (!isset($GLOBALS['db']) || !is_object($GLOBALS['db'])) die('Forbidden');
 
 $html='';
 $cvProfile->fetch($id);
@@ -115,10 +116,13 @@ $html.='</table>';
                      $html.='<tr>';
                         $html.='<td colspan="3"  style="line-height:1px;"></td>'; 
                     $html.='</tr>';
+                    $skillById = cvFetchSkillsById($db, $CvSkill->rows);
                     foreach ($CvSkill->rows as $val) {
                         $html.='<tr>';
                             $competance = new Skill($db);
-                            $competance->fetch($val->fk_competance);
+                            $skillRow = isset($skillById[(int) $val->fk_competance]) ? $skillById[(int) $val->fk_competance] : null;
+                            $competance->icon = $skillRow ? $skillRow->icon : '';
+                            $competance->name = $skillRow ? $skillRow->name : '';
                                 $html.='<td style="width:7%;"></td><td style="width:58%;"align="left">';
 
                                     if($competance->icon){

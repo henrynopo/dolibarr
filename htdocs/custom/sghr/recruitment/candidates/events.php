@@ -5,9 +5,15 @@ if (! $res && file_exists("../../../../main.inc.php")) $res=@include("../../../.
 if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../../../../main.inc.php"); // sghr deeper
 if (! $res && file_exists("../../main.inc.php")) $res=@include("../../main.inc.php");       // For root directory
 if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main.inc.php"); // For "custom" 
+if (! $res) { die('Include of main fails'); }
 
+
+// Entry gate: module enabled, internal user with the recruitment read right, before any data is read
+if (!isModEnabled('sghr') || empty($user->id) || $user->socid > 0) accessforbidden();
+if (!$user->admin && !$user->hasRight('sghr', 'rec', 'read')) accessforbidden();
 
 require_once DOL_DOCUMENT_ROOT.'/core/lib/admin.lib.php';
+dol_include_once('/sghr/lib/sghr.lib.php');
 dol_include_once('/sghr/recruitment/class/CandidateStage.class.php');
 dol_include_once('/sghr/recruitment/class/Candidate.class.php');
 dol_include_once('/sghr/recruitment/lib/recrutement.lib.php');
@@ -18,6 +24,7 @@ dol_include_once('/core/class/html.form.class.php');
 
 
 $langs->load('recruitment@sghr');
+$langs->load('sghr@sghr');
 
 $modname = $langs->trans("Candidate");
 // print_r(picto_from_langcode($langs->defaultlang));die();
@@ -29,18 +36,19 @@ $etapes      	= new CandidateStage($db);
 $form        	= new Form($db);
 
 $var 				= true;
-$sortfield 			= ($_GET['sortfield']) ? $_GET['sortfield'] : "rowid";
-$sortorder 			= ($_GET['sortorder']) ? $_GET['sortorder'] : "DESC";
-$id 				= (int) $_GET['id'];
-$action   			= $_GET['action'];
+$sortfield 			= GETPOST('sortfield', 'aZ09') ? GETPOST('sortfield', 'aZ09') : "rowid";
+$sortorder 			= preg_match('/^(asc|desc)$/i', GETPOST('sortorder', 'aZ09')) ? strtoupper(GETPOST('sortorder', 'aZ09')) : "DESC";
+$id 				= GETPOST('id', 'int');
+$action   			= GETPOST('action', 'aZ09');    // read for compatibility only: this page has no state-changing action
 
-if (!$user->rights->sghr->rec->read) {
-	accessforbidden();
-}
+// (rights are checked by the entry gate at the top of this page)
 
 
-$id_candid = GETPOST('id_candid');
+$id_candid = (int) GETPOST('id_candid', 'int');
 $limit = GETPOST('limit', 'int') ?GETPOST('limit', 'int') : $conf->liste_limit;
+$param = '';    // legacy list parameters (no filter on this page)
+$filter = '';
+$id_recrutement = 0;
 
 
 $page 	= GETPOST("page",'int');
@@ -50,10 +58,21 @@ $offset = $limit * $page;
 $pageprev = $page - 1;
 $pagenext = $page + 1;
 
-$sql = "SELECT * FROM ".MAIN_DB_PREFIX."candid_events WHERE fk_candidat=".$id_candid;
+// Multicompany: the events are reached only through their parent candidature, which must belong to the current
+// entity (llx_Candidate.entity, the same predicate as Candidate::fetch()). The entity column of the event row is
+// deliberately not tested, so that no historical event is hidden by a wrong value on the event row itself.
+$sql = "SELECT e.* FROM ".MAIN_DB_PREFIX."candid_events AS e";
+$sql .= " WHERE e.fk_candidat = ".(int) $id_candid;
+$sql .= " AND EXISTS (SELECT 1 FROM ".MAIN_DB_PREFIX."Candidate AS c WHERE c.rowid = e.fk_candidat AND c.entity = ".(int) $conf->entity.")";
 
 $result = $db->query($sql);
-$nbtotalofrecords = $db->num_rows($result);
+if ($result) {
+	$nbtotalofrecords = $db->num_rows($result);
+	$db->free($result);
+} else {
+	dol_syslog('events.php: '.$db->lasterror(), LOG_ERR);
+	$nbtotalofrecords = 0;
+}
 if (($page * $limit) > $nbtotalofrecords)	// if total resultset is smaller then paging size (filtering), goto and load page 0
 {
 	$page = 0;
@@ -61,12 +80,32 @@ if (($page * $limit) > $nbtotalofrecords)	// if total resultset is smaller then 
 }
 
 
-$sql .= $db->order('date', 'DESC');
+$sql .= $db->order('e.date', 'DESC');
 $sql .= $db->plimit($limit + 1, $offset);
 $resql = $db->query($sql);
+
+$num = 0;
+$event_lines = array();
+$stage_ids = array();
 if ($resql)
 {
 	$num = $db->num_rows($resql);
+	// Batch load: read the page of events first, then load their stages in ONE query (no fetch() inside a loop)
+	while ($obj = $db->fetch_object($resql))
+	{
+		$event = explode('_', (string) $obj->event);
+		$obj->typ_event = isset($event[0]) ? (string) $event[0] : '';
+		$obj->id_event = isset($event[1]) ? (int) $event[1] : 0;
+		if ($obj->id_event > 0) $stage_ids[$obj->id_event] = $obj->id_event;
+		$event_lines[] = $obj;
+	}
+	$db->free($resql);
+	if (count($event_lines) > $limit) array_splice($event_lines, (int) $limit);    // the query fetches one row more than the page size
+}
+$stages = array();
+if (!empty($stage_ids) && $etapes->fetchAll('', '', 0, 0, ' AND rowid IN ('.implode(',', $stage_ids).')') > 0)
+{
+	foreach ($etapes->rows as $line) $stages[(int) $line->rowid] = $line->label;
 }
 
 
@@ -74,18 +113,18 @@ if ($resql)
 $morejs  = array();
 llxHeader(array(), $modname,'','','','',$morejs,0,0);
 
-print_barre_liste($modname, $page, $_SERVER["PHP_SELF"], $param, '', '', '', $num, $nbtotalofrecords, 'generic', 0, '', '', $limit, 0, 0, 1);
+print_barre_liste($modname, $page, dol_escape_htmltag($_SERVER["PHP_SELF"]), $param, '', '', '', $num, $nbtotalofrecords, 'generic', 0, '', '', $limit, 0, 0, 1);
 
 $head = menu_candidature($id_candid);
-dol_fiche_head(
+print dol_get_fiche_head(
     $head,
     'events',
-    '', 
+    '',
     0,
     "recruitment@sghr"
 );
 
-print '<form method="get" action="'.$_SERVER["PHP_SELF"].'" class="Event_cnadid">'."\n";
+print '<form method="get" action="'.dol_escape_htmltag($_SERVER["PHP_SELF"]).'" class="Event_cnadid">'."\n";
 	
 	print '<input name="pagem" type="hidden" value="'.$page.'">';
 	print '<input name="offsetm" type="hidden" value="'.$offset.'">';
@@ -101,19 +140,13 @@ print '<form method="get" action="'.$_SERVER["PHP_SELF"].'" class="Event_cnadid"
 
 			$i = 0;
 			$totalarray = array();
-			while ($i < min($num, $limit))
+			foreach ($event_lines as $obj)
 			{
-				$obj = $db->fetch_object($resql);
-				$event = explode('_', $obj->event);
-
-				$typ_event = $event[0];
-				$id_event = $event[1];
-    			$etape = new CandidateStage($db);
-    			$etape->fetch($id_event);
+				$stage_label = isset($stages[$obj->id_event]) ? $stages[$obj->id_event] : '';
 
 				print '<tr>';
 					print '<td class="width150">'.dol_print_date($db->jdate($obj->date),'dayhoursec').'</td>';
-					print '<td>'.$langs->trans('event_'.$typ_event).' '.$langs->trans($etape->label).'</td>';
+					print '<td>'.$langs->trans('event_'.dol_escape_htmltag($obj->typ_event)).' '.dol_escape_htmltag($langs->trans((string) $stage_label)).'</td>';
 				print '</tr>';
 				$i++;
 			}

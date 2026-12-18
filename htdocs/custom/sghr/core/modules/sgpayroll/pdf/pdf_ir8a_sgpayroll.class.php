@@ -32,6 +32,7 @@ class pdf_ir8a_sgpayroll
 	{
 		list($pdf, $filename) = $this->buildIr8aPdf($userId, $ya);
 		$dest = ($mode === 'inline') ? 'I' : 'D';
+		if (!headers_sent()) header('X-Content-Type-Options: nosniff');
 		$pdf->Output($filename, $dest);
 	}
 
@@ -73,8 +74,10 @@ class pdf_ir8a_sgpayroll
 		// Fetch AIS data
 		$sql = "SELECT ar.*, u.lastname, u.firstname, e.nric_fin, e.id_type, e.dob, e.citizenship, u.gender, u.address, u.town, u.zip, u.job AS designation, e.bank_name AS payment_bank, e.work_contract_date, e.cessation_date";
 		$sql .= " FROM ".MAIN_DB_PREFIX."sgpayroll_ais_review ar";
-		$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = ar.fk_user";
-		$sql .= " LEFT JOIN ".MAIN_DB_PREFIX."sgpayroll_employee e ON e.fk_user = ar.fk_user";
+		$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = ar.fk_user AND u.entity IN (".getEntity('user').")";
+		// One employee profile per (user, entity): without the entity predicate a user
+		// employed by several entities would match several rows and the first one wins.
+		$sql .= " LEFT JOIN ".MAIN_DB_PREFIX."sgpayroll_employee e ON e.fk_user = ar.fk_user AND e.entity = ".(int)$conf->entity;
 		$sql .= " WHERE ar.fk_user = ".(int)$userId." AND ar.year_of_assessment = ".(int)$ya;
 		$sql .= " AND ar.entity = ".(int)$conf->entity;
 		
@@ -327,7 +330,9 @@ class pdf_ir8a_sgpayroll
 		$pdf->Cell(100, 4, "IR8A (1/".($ya).")", 0, 0, 'L');
 		$pdf->Cell(0, 4, "* Delete where applicable", 0, 1, 'R');
 
-		$filename = 'IR8A_YA'.$ya.'_'.preg_replace('/\s+/', '_', $obj->lastname).'.pdf';
+		// Name comes from a user record: the module helper makes it safe for the file system and for
+		// the Content-Disposition header (control characters, quotes, length)
+		$filename = dol_sanitizeFileName('IR8A_YA'.(int) $ya.'_'.sghr_name_for_file($obj->lastname).'.pdf');
 		return array($pdf, $filename);
 	}
 }

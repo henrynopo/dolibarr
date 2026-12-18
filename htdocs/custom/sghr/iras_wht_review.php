@@ -26,9 +26,12 @@ require_once DOL_DOCUMENT_ROOT.'/core/class/html.form.class.php';
 dol_include_once('sghr/lib/sghr.lib.php');
 
 if (!isModEnabled('sghr')) accessforbidden();
+// Internal users only: a company-wide statutory review never goes to an external third-party contact.
+if (empty($user->id) || $user->socid > 0) accessforbidden();
 if (!$user->admin && !$user->hasRight('sghr', 'ais', 'review')) accessforbidden();
 
-$langs->loadLangs(array('sghr@sghr', 'hrm'));
+// 'errors' carries the core error keys used below (ErrorBadParameters, Error)
+$langs->loadLangs(array('sghr@sghr', 'hrm', 'errors'));
 $hookmanager->initHooks(array('sghrwhtreview'));
 
 $entity     = (int)($conf->entity ?? 1);
@@ -40,44 +43,71 @@ if (GETPOST('button_removefilter_x', 'alpha')) {
 	$searchYear  = (int)dol_print_date(dol_now(), '%Y');
 	$searchMonth = (int)dol_print_date(dol_now(), '%m');
 }
+// A tampered period must never yield an empty or wrong IR37A file
+if ($searchMonth < 1 || $searchMonth > 12 || $searchYear < 1900 || $searchYear > 2100) {
+	setEventMessages($langs->trans('ErrorBadParameters'), null, 'errors');
+	header('Location: iras_wht_review.php'); exit;
+}
 
 // ── CSV Export (IR37A data) ───────────────────────────────────────────────────
+/**
+ * Quote one CSV cell holding free text / user-controlled data (name, NRIC/FIN, status...):
+ * neutralise spreadsheet-formula payloads (= + - @, also when preceded by whitespace or
+ * control characters) and CR/LF/TAB record payloads, and double embedded quotes.
+ * Amount columns are never passed here: they stay numeric. Same neutraliser as
+ * cpf_csv_cell() of export/cpf_export.php (a page script, hence this local copy).
+ */
+function sghr_wht_csv_cell($value)
+{
+	$v = preg_replace('/[\r\n\t]+/', ' ', trim((string)$value));
+	$v = trim(preg_replace('/[\x00-\x1F\x7F]+/', '', $v));
+	return '"'.str_replace('"', '""', sgpayroll_csv_safe($v)).'"';
+}
+
 if ($action === 'export_wht') {
 	$sql  = "SELECT u.lastname, u.firstname, e.nric_fin, e.tax_residency, e.citizenship,";
 	$sql .= " pl.ordinary_wages, pl.additional_wages,";
 	$sql .= " pl.gross_salary, pl.withholding_tax, pl.status";
 	$sql .= " FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line pl";
 	$sql .= " INNER JOIN ".MAIN_DB_PREFIX."sgpayroll_payroll p ON p.rowid = pl.fk_payroll";
-	$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = pl.fk_user";
+	$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = pl.fk_user AND u.entity IN (".getEntity('user').")";
 	$sql .= " LEFT JOIN ".MAIN_DB_PREFIX."sgpayroll_employee e ON e.fk_user = pl.fk_user AND e.entity = ".$entity;
 	$sql .= " WHERE p.pay_year = ".(int)$searchYear." AND p.pay_month = ".(int)$searchMonth;
-	$sql .= " AND pl.withholding_tax > 0 AND pl.entity = ".$entity;
+	$sql .= " AND p.entity = ".$entity." AND pl.withholding_tax > 0 AND pl.entity = ".$entity;
 	$sql .= " ORDER BY u.lastname, u.firstname";
 
 	$resql  = $db->query($sql);
+	if (!$resql) {
+		// No file on a failed query: an empty IR37A must never look like a valid return
+		dol_syslog('iras_wht_review: WHT export query failed: '.$db->lasterror(), LOG_ERR);
+		setEventMessages($langs->trans('Error'), null, 'errors');
+		header('Location: iras_wht_review.php'); exit;
+	}
 	$lines  = array();
 	$lines[] = implode(',', array('"Full Name"','"NRIC/FIN"','"Tax Residency"','"Citizenship"','"OW"','"AW"','"Gross Income"','"WHT Amount ($)"','"WHT Rate"','"Status"'));
 	$dueDate = sprintf('%04d-%02d-15', $searchMonth == 12 ? $searchYear + 1 : $searchYear, $searchMonth == 12 ? 1 : $searchMonth + 1);
 	while ($obj = $db->fetch_object($resql)) {
 		$whtRate = $obj->gross_salary > 0 ? round(($obj->withholding_tax / $obj->gross_salary) * 100, 1).'%' : '—';
 		$lines[] = implode(',', array(
-			'"'.dol_string_unaccent(sgpayroll_csv_safe(sgpayroll_format_employee_name($obj->firstname, $obj->lastname))).'"',
-			'"'.($obj->nric_fin ?? '').'"',
-			'"'.ucfirst($obj->tax_residency ?? 'non_resident').'"',
-			'"'.($obj->citizenship ?? '').'"',
+			sghr_wht_csv_cell(dol_string_unaccent(sgpayroll_format_employee_name($obj->firstname, $obj->lastname))),
+			sghr_wht_csv_cell($obj->nric_fin ?? ''),
+			sghr_wht_csv_cell(ucfirst($obj->tax_residency ?? 'non_resident')),
+			sghr_wht_csv_cell($obj->citizenship ?? ''),
 			number_format((float)$obj->ordinary_wages, 2, '.', ''),
 			number_format((float)$obj->additional_wages, 2, '.', ''),
 			number_format((float)$obj->gross_salary, 2, '.', ''),
 			number_format((float)$obj->withholding_tax, 2, '.', ''),
-			'"'.$whtRate.'"',
-			'"'.ucfirst($obj->status ?? '').'"',
+			sghr_wht_csv_cell($whtRate),
+			sghr_wht_csv_cell(ucfirst($obj->status ?? '')),
 		));
 	}
-	$filename = 'IRAS_WHT_IR37A_'.sprintf('%04d%02d', $searchYear, $searchMonth).'.csv';
+	$filename = dol_sanitizeFileName('IRAS_WHT_IR37A_'.sprintf('%04d%02d', $searchYear, $searchMonth).'.csv');
+	$output   = "\xEF\xBB\xBF".implode("\n", $lines);
 	header('Content-Type: text/csv; charset=utf-8');
 	header('Content-Disposition: attachment; filename="'.$filename.'"');
-	echo "\xEF\xBB\xBF";
-	echo implode("\n", $lines);
+	header('X-Content-Type-Options: nosniff');
+	header('Content-Length: '.strlen($output));
+	echo $output;
 	exit;
 }
 
@@ -90,10 +120,10 @@ $sql .= " pl.withholding_tax, pl.net_pay,";
 $sql .= " p.pay_year, p.pay_month";
 $sql .= " FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line pl";
 $sql .= " INNER JOIN ".MAIN_DB_PREFIX."sgpayroll_payroll p ON p.rowid = pl.fk_payroll";
-$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = pl.fk_user";
+$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = pl.fk_user AND u.entity IN (".getEntity('user').")";
 $sql .= " LEFT JOIN ".MAIN_DB_PREFIX."sgpayroll_employee e ON e.fk_user = pl.fk_user AND e.entity = ".$entity;
 $sql .= " WHERE p.pay_year = ".(int)$searchYear." AND p.pay_month = ".(int)$searchMonth;
-$sql .= " AND pl.withholding_tax > 0 AND pl.entity = ".$entity;
+$sql .= " AND p.entity = ".$entity." AND pl.withholding_tax > 0 AND pl.entity = ".$entity;
 $sql .= " ORDER BY u.lastname, u.firstname";
 
 $resql  = $db->query($sql);
@@ -221,7 +251,7 @@ foreach ($rows as $r) {
 	print '<td class="right"><b>'.$whtRate.'</b></td>';
 	print '<td class="right"><b class="text-danger">'.price($r->withholding_tax).'</b></td>';
 	print '<td class="right">'.price($r->net_pay).'</td>';
-	print '<td class="center"><span class="badge '.$statusClass.'">'.$statusLabel.'</span></td>';
+	print '<td class="center"><span class="badge '.$statusClass.'">'.dol_escape_htmltag($statusLabel).'</span></td>';
 	print '</tr>';
 }
 

@@ -19,11 +19,12 @@ dol_include_once('sghr/class/employee.class.php');
 dol_include_once('sghr/lib/sghr.lib.php');
 
 if (!isModEnabled("sghr")) accessforbidden();
+if (empty($user->id) || $user->socid > 0) accessforbidden(); // never anonymous, never external users
 $langs->loadLangs(array('sghr@sghr', 'users'));
 
-$fkUser = GETPOST('fk_user', 'int');
+$fkUser = GETPOSTINT('fk_user');
 $action = GETPOST('action', 'alpha');
-$rowid  = GETPOST('rowid', 'int');
+$rowid  = GETPOSTINT('rowid');
 $editRowFromPost = null;
 $addFormPrefill = null;
 
@@ -31,7 +32,8 @@ $addFormPrefill = null;
 $canEditFull = $user->admin || $user->hasRight('sghr', 'employee', 'write');
 if (!$canEditFull) accessforbidden();
 
-// Load user
+// Load user: the employee must be a Dolibarr user of the current entity space (never another entity's user)
+if ($fkUser > 0 && !sghr_user_is_in_entity_scope($db, $fkUser)) accessforbidden();
 $empUser = new User($db);
 $empUser->fetch($fkUser);
 if (empty($empUser->id)) accessforbidden();
@@ -45,14 +47,26 @@ $sqlCheck = "SHOW TABLES LIKE '".$db->escape(MAIN_DB_PREFIX.'sgpayroll_employee_
 $resCheck = $db->query($sqlCheck);
 $jobposTableExists = ($resCheck && $db->num_rows($resCheck) > 0);
 
-// Handle actions
+// Raw error text of the class, escaped once for the message stack
+$sghrJobposError = function () use ($emp, $langs) {
+	return dol_escape_htmltag((string) ($emp->error ?: $langs->transnoentitiesnoconv('Error')));
+};
+
+// Every write action: right (HR only, checked above) + POST + valid token
 if (in_array($action, array('add_jobpos', 'update_jobpos', 'delete_jobpos'), true)) {
-	$tok = GETPOST('token', 'aZ09');
-	if (empty($tok) || !verifyToken($tok)) {
+	$isPost = (isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] === 'POST');
+	if (!$isPost || !verifyToken(GETPOST('token', 'aZ09'))) {
 		setEventMessages($langs->trans('InvalidToken'), null, 'errors');
 		header('Location: employee_jobpos.php?fk_user='.$fkUser);
 		exit;
 	}
+}
+
+// A row can be edited or deleted only when it belongs to the requested employee (rowid + fk_user + entity)
+if (($action === 'update_jobpos' || $action === 'delete_jobpos') && $emp->fetchJobPositionHistoryRow($fkUser, $rowid) === null) {
+	setEventMessages($langs->trans('ErrorRecordNotFound'), null, 'errors');
+	header('Location: employee_jobpos.php?fk_user='.$fkUser);
+	exit;
 }
 
 if ($action === 'add_jobpos') {
@@ -70,7 +84,7 @@ if ($action === 'add_jobpos') {
 		header('Location: employee_jobpos.php?fk_user='.$fkUser);
 		exit;
 	}
-	setEventMessages($emp->error ?: $langs->trans('Error'), null, 'errors');
+	setEventMessages($sghrJobposError(), null, 'errors');
 	$addFormPrefill = array('job_position' => $title, 'contract_currency' => $contractCcy, 'contract_salary' => $contractSal, 'date_start' => $startTs, 'date_end' => $endTs);
 }
 
@@ -90,7 +104,7 @@ if ($action === 'update_jobpos') {
 		header('Location: employee_jobpos.php?fk_user='.$fkUser);
 		exit;
 	}
-	setEventMessages($emp->error ?: $langs->trans('Error'), null, 'errors');
+	setEventMessages($sghrJobposError(), null, 'errors');
 	$editRowFromPost = array('rowid' => $rowid, 'job_position' => $title, 'contract_currency' => $contractCcy, 'contract_salary' => $contractSal, 'date_start' => $startTs, 'date_end' => $endTs);
 }
 
@@ -100,7 +114,7 @@ if ($action === 'delete_jobpos') {
 		$emp->syncCurrentJobPositionFromHistory($fkUser, $user);
 		setEventMessages($langs->trans('RecordDeleted'), null, 'mesgs');
 	} else {
-		setEventMessages($emp->error ?: $langs->trans('Error'), null, 'errors');
+		setEventMessages($sghrJobposError(), null, 'errors');
 	}
 	header('Location: employee_jobpos.php?fk_user='.$fkUser);
 	exit;
@@ -111,19 +125,19 @@ $editRow = null;
 if (!empty($editRowFromPost) && !empty($editRowFromPost['rowid'])) {
 	$editRow = $editRowFromPost;
 } elseif ($action === 'edit' && $rowid > 0) {
+	// Scoped read (rowid + fk_user + entity): a row of another employee or entity is simply not found
 	$editRow = $emp->fetchJobPositionHistoryRow($fkUser, $rowid);
+	if ($editRow === null) {
+		setEventMessages($langs->trans('ErrorRecordNotFound'), null, 'errors');
+	}
 }
 
 // Page
-$title = $langs->trans('PositionHistory').' — '.$empUser->getFullName($langs);
+$title = $langs->trans('PositionHistory').' — '.dol_escape_htmltag($empUser->getFullName($langs));
 llxHeader('', $title, '');
 
 $linkback = '<a href="employee_card.php?fk_user='.$fkUser.'">'.$langs->trans('Back').'</a>';
 print load_fiche_titre($title, $linkback, 'user');
-
-if (!$emp->fetchLatestJobPosition($fkUser) && empty($empUser->job) && !$emp->fetchJobPositionHistory($fkUser, 1) && !$emp->fetchJobPositionHistory($fkUser, 1)) {
-	// No-op; keep page quiet
-}
 
 // Warning when table missing or contract columns missing (upgrade 12a)
 if (!$jobposTableExists) {
@@ -173,32 +187,17 @@ if (!empty($editRow)) {
 	if (isset($addFormPrefill['date_end']) && $addFormPrefill['date_end'] !== '') $endTs = $addFormPrefill['date_end'];
 }
 
-// Currency list: simple code => label so option value is the code (ensures POST contract_currency is correct)
-$currencies = array('SGD'=>'SGD','USD'=>'USD','EUR'=>'EUR','GBP'=>'GBP','MYR'=>'MYR','CNY'=>'CNY','HKD'=>'HKD','JPY'=>'JPY','AUD'=>'AUD');
-if (!empty($conf->multicurrency->enabled) && file_exists(DOL_DOCUMENT_ROOT.'/core/class/html.formmulticurrency.class.php')) {
-	require_once DOL_DOCUMENT_ROOT.'/core/class/html.formmulticurrency.class.php';
-	$formmc = new FormMultiCurrency($db);
-	$list = $formmc->get_list_currencies();
-	if (is_array($list)) {
-		$currencies = array();
-		foreach ($list as $code => $item) {
-			$currencies[$code] = is_array($item) ? ($item['label'] ?? $code) : $item;
-		}
-	}
-}
-$contractCcyHtml = '<select name="contract_currency" id="contract_currency" class="flat">';
-foreach ($currencies as $code => $label) {
-	$sel = (strtoupper((string)$contractCcyVal) === strtoupper((string)$code)) ? ' selected="selected"' : '';
-	$contractCcyHtml .= '<option value="'.dol_escape_htmltag($code).'"'.$sel.'>'.dol_escape_htmltag($label).'</option>';
-}
-$contractCcyHtml .= '</select>';
+// Core dictionary of currencies (llx_currencies, entity-aware): the option value is the ISO code,
+// so every currency already stored on the profile stays selectable (a hard-coded list would silently
+// rewrite an unknown currency into the first entry on save).
+$contractCcyHtml = $form->selectCurrency((string) $contractCcyVal, 'contract_currency', 1);
 
 print '<table class="border tableforfield centpercent">';
 print '<tr class="liste_titre"><td colspan="2">'.($editRow ? $langs->trans('Edit') : $langs->trans('Add')).'</td></tr>';
 print '<tr><td class="titlefield">'.$langs->trans('JobPosition').'</td><td><input type="text" name="job_position" class="flat minwidth300" value="'.dol_escape_htmltag($jobPosVal).'"></td></tr>';
 print '<tr><td>'.$langs->trans('Period').'</td><td>';
-ob_start(); $form->select_date($startTs, 'datestart', 0, 0, 1, 'datestart'); $startHtml = ob_get_clean();
-ob_start(); $form->select_date($endTs, 'dateend', 0, 0, 1, 'dateend'); $endHtml = ob_get_clean();
+$startHtml = $form->selectDate($startTs, 'datestart', 0, 0, 1, 'datestart');
+$endHtml = $form->selectDate($endTs, 'dateend', 0, 0, 1, 'dateend');
 print $langs->trans('DateStart').' '.$startHtml.' &nbsp; '.$langs->trans('DateEnd').' '.$endHtml;
 print '</td></tr>';
 print '<tr><td>'.$langs->trans('ContractCurrency').'</td><td>'.$contractCcyHtml.'</td></tr>';

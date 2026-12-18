@@ -11,6 +11,11 @@
  * For SDL/SHG tests without DB, pass null to use hardcoded defaults.
  */
 
+// Command line only: never executable through the web server
+if (PHP_SAPI !== 'cli') {
+	die('This script is a command line verification tool.');
+}
+
 define('DOL_DOCUMENT_ROOT', realpath(__DIR__.'/../../..'));
 define('MAIN_DB_PREFIX', 'llx_');
 

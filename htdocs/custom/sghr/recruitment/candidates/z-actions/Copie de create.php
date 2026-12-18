@@ -3,6 +3,7 @@
         crossorigin="anonymous">
 </script> -->
 <?php
+if (!isset($GLOBALS['db']) || !is_object($GLOBALS['db'])) die('Forbidden');
 
     if ($action == 'create' && $request_method === 'POST') {
 

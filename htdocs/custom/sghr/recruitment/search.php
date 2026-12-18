@@ -5,6 +5,7 @@ if (! $res && file_exists("../../../../main.inc.php")) $res=@include("../../../.
 if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../../../../main.inc.php"); // sghr deeper
 if (! $res && file_exists("../main.inc.php")) $res=@include("../main.inc.php");       // For root directory
 if (! $res && file_exists("../../main.inc.php")) $res=@include("../../main.inc.php"); // For "custom" 
+if (! $res) { die('Include of main fails'); }
 
 
 dol_include_once('/sghr/recruitment/class/CandidateStage.class.php');
@@ -16,6 +17,7 @@ require_once DOL_DOCUMENT_ROOT.'/contact/class/contact.class.php';
 
 
 $langs->load('recruitment@sghr');
+$langs->load('sghr@sghr');
 
 $modname = $langs->trans("recru_recherche_avancee_condid");
 
@@ -30,12 +32,15 @@ $JobPosition         = new JobPosition($db);
 $form           = new Form($db);
 
 $var 				= true;
-$sortfield 			= ($_GET['sortfield']) ? $_GET['sortfield'] : "rowid";
-$sortorder 			= ($_GET['sortorder']) ? $_GET['sortorder'] : "DESC";
-$id 				= (int) $_GET['id'];
-$action   			= $_GET['action'];
+$sortfield 			= GETPOST('sortfield', 'aZ09') ? GETPOST('sortfield', 'aZ09') : "rowid";
+if (!in_array($sortfield, array('rowid', 'sujet', 'nom', 'prenom', 'niveau', 'email', 'tel', 'mobile', 'poste', 'Department', 'responsable', 'contact', 'origine', 'etape', 'date_depot', 'date_disponible', 'salaire_demande', 'salaire_propose', 'appreciation', 'apport_par', 'Tag', 'refuse', 'employe'), true)) $sortfield = 'rowid';
+$sortorder 			= preg_match('/^(asc|desc)$/i', GETPOST('sortorder', 'aZ09')) ? strtoupper(GETPOST('sortorder', 'aZ09')) : "DESC";
+$id 				= (int) GETPOST('id', 'int');
+$action   			= GETPOST('action', 'aZ09');
 
-if (!$user->rights->sghr->rec->read) {
+dol_include_once('/sghr/recruitment/lib/recrutement.lib.php');
+
+if (!isModEnabled('sghr') || (empty($user->id) || $user->socid > 0) || (!$user->admin && !$user->hasRight('sghr', 'rec', 'read'))) {
 	accessforbidden();
 }
 
@@ -45,7 +50,7 @@ $filter = "";
 $limit 	= $conf->liste_limit+1;
 
 $page 	= GETPOST("page",'int');
-$page = is_numeric($page) ? $page : 0;
+$page = (int) $page;
 $page = $page == -1 ? 0 : $page;
 $offset = $limit * $page;
 $pageprev = $page - 1;
@@ -58,100 +63,93 @@ if (GETPOST("button_removefilter_x") || GETPOST("button_removefilter") || $page 
 
 
 // Filtrage par JobPosition
-$srchpost_label 		= GETPOST('srchpost_label');
-$srchpost_departement 	= GETPOST('srchpost_departement');
-$srchpost_lieu 			= GETPOST('srchpost_lieu');
-$srchpost_email 		= GETPOST('srchpost_email');
-$srchpost_date 			= GETPOST('srchpost_date');
-$srchpost_status 		= GETPOST('srchpost_status');
-$srchpost_nb_nouveauemploye = GETPOST('srchpost_nb_nouveauemploye');
-$srchpost_responsable_RH 	= GETPOST('srchpost_responsable_RH');
-$srchpost_responsable_recrutement = GETPOST('srchpost_responsable_recrutement');
-if(!empty($srchpost_date)){
-	$date=explode('/', $srchpost_date);
-    $srchpost_date=$date[2].'-'.$date[1].'-'.$date[0];
-}
+$srchpost_label 		= (int) GETPOST('srchpost_label', 'int');
+$srchpost_departement 	= (int) GETPOST('srchpost_departement', 'int');
+$srchpost_lieu 			= (int) GETPOST('srchpost_lieu', 'int');
+$srchpost_email 		= GETPOST('srchpost_email', 'alpha');
+$srchpost_date 			= recrutement_sql_date(GETPOST('srchpost_date', 'alpha'));
+$srchpost_status 		= GETPOST('srchpost_status', 'aZ09');
+$srchpost_nb_nouveauemploye = (float) GETPOST('srchpost_nb_nouveauemploye', 'alpha');
+$srchpost_responsable_RH 	= (int) GETPOST('srchpost_responsable_RH', 'int');
+$srchpost_responsable_recrutement = (int) GETPOST('srchpost_responsable_recrutement', 'int');
 
+// Filtrage par JobPosition (sub-selects limitees a l'entite courante)
+$sqlopt = ' AND entity = '.(int) $conf->entity.')';
 
 $filter .= ($srchpost_label > 0) ? " AND poste = ".$srchpost_label."\n" : "";
-$filter .= ($srchpost_departement > 0) ? " AND poste in (select rowid from `".MAIN_DB_PREFIX."JobPosition` where Department = ".$srchpost_departement.")\n" : "";
-$filter .= ($srchpost_lieu > 0) ? " AND poste in (select rowid from `".MAIN_DB_PREFIX."JobPosition` where lieu = ".$srchpost_lieu.")\n" : "";
-$filter .= (!empty($srchpost_email)) ? " AND poste in (select rowid from `".MAIN_DB_PREFIX."JobPosition` where email like '%".$srchpost_email."%')\n" : "";
-$filter .= ($srchpost_responsable_recrutement > 0) ? " AND poste in (select rowid from `".MAIN_DB_PREFIX."JobPosition` where responsable_recrutement = ".$srchpost_responsable_recrutement.")\n" : "";
-$filter .= (!empty($srchpost_nb_nouveauemploye)) ? " AND poste in (select rowid from `".MAIN_DB_PREFIX."JobPosition` where nb_nouveauemploye = ".$srchpost_nb_nouveauemploye.")\n" : "";
-$filter .= ($srchpost_responsable_RH > 0) ? " AND poste in (select rowid from `".MAIN_DB_PREFIX."JobPosition` where responsable_RH = ".$srchpost_responsable_RH.")\n" : "";
-$filter .= (!empty($srchpost_date)) ? " AND poste in (select rowid from `".MAIN_DB_PREFIX."JobPosition` where CAST(date as date) >= ".$srchpost_date.")\n" : "";
-$filter .= (!empty($srchpost_status)) ? " AND poste in (select rowid from `".MAIN_DB_PREFIX."JobPosition` where status = '".$srchpost_status."')\n" : "";
+$filter .= ($srchpost_departement > 0) ? " AND poste in (select rowid from `".MAIN_DB_PREFIX."JobPosition` where Department = ".$srchpost_departement.$sqlopt."\n" : "";
+$filter .= ($srchpost_lieu > 0) ? " AND poste in (select rowid from `".MAIN_DB_PREFIX."JobPosition` where lieu = ".$srchpost_lieu.$sqlopt."\n" : "";
+$filter .= (!empty($srchpost_email)) ? " AND poste in (select rowid from `".MAIN_DB_PREFIX."JobPosition` where email like '%".recrutement_sql_like($srchpost_email)."%".$sqlopt."\n" : "";
+$filter .= ($srchpost_responsable_recrutement > 0) ? " AND poste in (select rowid from `".MAIN_DB_PREFIX."JobPosition` where responsable_recrutement = ".$srchpost_responsable_recrutement.$sqlopt."\n" : "";
+$filter .= (!empty($srchpost_nb_nouveauemploye)) ? " AND poste in (select rowid from `".MAIN_DB_PREFIX."JobPosition` where nb_nouveauemploye = ".$srchpost_nb_nouveauemploye.$sqlopt."\n" : "";
+$filter .= ($srchpost_responsable_RH > 0) ? " AND poste in (select rowid from `".MAIN_DB_PREFIX."JobPosition` where responsable_RH = ".$srchpost_responsable_RH.$sqlopt."\n" : "";
+$filter .= (!empty($srchpost_date)) ? " AND poste in (select rowid from `".MAIN_DB_PREFIX."JobPosition` where CAST(date as date) >= '".$srchpost_date."' AND entity = ".(int) $conf->entity.")\n" : "";
+$filter .= (!empty($srchpost_status)) ? " AND poste in (select rowid from `".MAIN_DB_PREFIX."JobPosition` where status = '".$srchpost_status."' AND entity = ".(int) $conf->entity.")\n" : "";
 
 
 
 
 
 // Filtrage par Candidate
-$srchcandi_sujet	= 	GETPOST('srchcandi_sujet');
-$srchcandi_etape	= 	GETPOST('srchcandi_etape');
-$srchcandi_nom		= 	GETPOST('srchcandi_nom');
-$srchcandi_niveau	= 	GETPOST('srchcandi_niveau');
-$srchcandi_contact	= 	GETPOST('srchcandi_contact');
-$srchcandi_email	= 	GETPOST('srchcandi_email');
-$srchcandi_tel		= 	GETPOST('srchcandi_tel');
-$srchcandi_mobile	= 	GETPOST('srchcandi_mobile');
-$srchcandi_origine	= 	GETPOST('srchcandi_origine');
-$srchcandi_poste	= 	GETPOST('srchcandi_poste');
-$srchcandi_resume	= 	GETPOST('srchcandi_resume');
-$srchcandi_date_depot	= 	GETPOST('srchcandi_date_depot');
-$srchcandi_responsable	= 	GETPOST('srchcandi_responsable');
-$srchcandi_departement	= 	GETPOST('srchcandi_departement');
-$srchcandi_appreciation	= 	GETPOST('srchcandi_appreciation');
-$srchcandi_apport_par	= 	GETPOST('srchcandi_apport_par');
-$srchcandi_salaire_demande	= 	GETPOST('srchcandi_salaire_demande');
-$srchcandi_salaire_propose	= 	GETPOST('srchcandi_salaire_propose');
-$srchcandi_date_disponible	= 	GETPOST('srchcandi_date_disponible');
-$etiq						= 	GETPOST('srchcandi_etiquettes');
+$srchcandi_sujet	= 	GETPOST('srchcandi_sujet', 'alpha');
+$srchcandi_etape	= 	GETPOST('srchcandi_etape', 'array:int');
+$srchcandi_nom		= 	GETPOST('srchcandi_nom', 'alpha');
+$srchcandi_niveau	= 	GETPOST('srchcandi_niveau', 'alpha');
+$srchcandi_contact	= 	(int) GETPOST('srchcandi_contact', 'int');
+$srchcandi_email	= 	GETPOST('srchcandi_email', 'alpha');
+$srchcandi_tel		= 	GETPOST('srchcandi_tel', 'alpha');
+$srchcandi_mobile	= 	GETPOST('srchcandi_mobile', 'alpha');
+$srchcandi_origine	= 	(int) GETPOST('srchcandi_origine', 'int');
+$srchcandi_poste	= 	(int) GETPOST('srchcandi_poste', 'int');
+$srchcandi_resume	= 	GETPOST('srchcandi_resume', 'alpha');
+$srchcandi_date_depot	= 	recrutement_sql_date(GETPOST('srchcandi_date_depot', 'alpha'));
+$srchcandi_responsable	= 	(int) GETPOST('srchcandi_responsable', 'int');
+$srchcandi_departement	= 	(int) GETPOST('srchcandi_departement', 'int');
+$srchcandi_appreciation	= 	(int) GETPOST('srchcandi_appreciation', 'int');
+$srchcandi_apport_par	= 	GETPOST('srchcandi_apport_par', 'alpha');
+$srchcandi_salaire_demande	= 	(float) GETPOST('srchcandi_salaire_demande', 'alpha');
+$srchcandi_salaire_propose	= 	(float) GETPOST('srchcandi_salaire_propose', 'alpha');
+$srchcandi_date_disponible	= 	recrutement_sql_date(GETPOST('srchcandi_date_disponible', 'alpha'));
+$etiq						= 	GETPOST('srchcandi_etiquettes', 'array:int');
 
 $srchcandi_etiquettes = "";
-if(!empty($etiq))
-    $srchcandi_etiquettes = implode(",", $etiq);
-
-if(!empty($srchcandi_date_depot)){
-	$date_depot=explode('/', $srchcandi_date_depot);
-    $srchcandi_date_depot=$date_depot[2].'-'.$date_depot[1].'-'.$date_depot[0];
+$etiq = (array) $etiq;
+foreach ($etiq as $etiqid) {
+    if ((int) $etiqid > 0) $srchcandi_etiquettes .= ((int) $etiqid).",";
 }
+$srchcandi_etiquettes = rtrim($srchcandi_etiquettes, ",");
+$etiq = array();
+foreach ($srchcandi_etiquettes === '' ? array() : explode(',', $srchcandi_etiquettes) as $etiqid) $etiq[] = (int) $etiqid;
 
-if(!empty($srchcandi_date_disponible)){
-	$date_disponible=explode('/', $srchcandi_date_disponible);
-    $srchcandi_date_disponible=$date_disponible[2].'-'.$date_disponible[1].'-'.$date_disponible[0];
-}
-
-if(!empty($srchcandi_etape)){
+if (is_array($srchcandi_etape) && !empty($srchcandi_etape)) {
 	$a = 0;
 	$filter .= " AND (";
 	foreach ($srchcandi_etape as $key => $value) {
 		if($a > 0)
 			$filter .= " OR";
-		$filter .= " etape = ".$value."";
+		$filter .= " etape = ".(int) $value."";
 		$a++;
 	}
 	$filter .= " )\n";
 }
 // print_r($srchcandi_etape);
-$filter .= (!empty($srchcandi_sujet)) ? " AND sujet like '%".$srchcandi_sujet."%'\n" : "";
-$filter .= (!empty($srchcandi_nom)) ? " AND nom like '%".$srchcandi_nom."%'\n" : "";
-$filter .= (!empty($srchcandi_niveau)) ? " AND niveau like '%".$srchcandi_niveau."%'\n" : "";
+$filter .= (!empty($srchcandi_sujet)) ? " AND sujet like '%".recrutement_sql_like($srchcandi_sujet)."%'\n" : "";
+$filter .= (!empty($srchcandi_nom)) ? " AND nom like '%".recrutement_sql_like($srchcandi_nom)."%'\n" : "";
+$filter .= (!empty($srchcandi_niveau)) ? " AND niveau like '%".recrutement_sql_like($srchcandi_niveau)."%'\n" : "";
 $filter .= (!empty($srchcandi_contact)) ? " AND contact = ".$srchcandi_contact."\n" : "";
 $filter .= (!empty($srchcandi_date_depot)) ? " AND CAST(date_depot as date) =  '".$srchcandi_date_depot."'\n" : "";
 $filter .= (!empty($srchcandi_responsable)) ? " AND responsable = ".$srchcandi_responsable."\n" : "";
 $filter .= (!empty($srchcandi_departement)) ? " AND Department = ".$srchcandi_departement."\n" : "";
-$filter .= (!empty($srchcandi_email)) ? " AND email like '%".$srchcandi_email."%'\n" : "";
-$filter .= (!empty($srchcandi_tel)) ? " AND tel like '%".$srchcandi_tel."%'\n" : "";
-$filter .= (!empty($srchcandi_mobile)) ? " AND mobile like '%".$srchcandi_mobile."%'\n" : "";
+$filter .= (!empty($srchcandi_email)) ? " AND email like '%".recrutement_sql_like($srchcandi_email)."%'\n" : "";
+$filter .= (!empty($srchcandi_tel)) ? " AND tel like '%".recrutement_sql_like($srchcandi_tel)."%'\n" : "";
+$filter .= (!empty($srchcandi_mobile)) ? " AND mobile like '%".recrutement_sql_like($srchcandi_mobile)."%'\n" : "";
 $filter .= (!empty($srchcandi_appreciation)) ? " AND appreciation = ".$srchcandi_appreciation."\n" : "";
 $filter .= (!empty($srchcandi_origine)) ? " AND origine = ".$srchcandi_origine."\n" : "";
-$filter .= (!empty($srchcandi_apport_par)) ? " AND apport_par like '%".$srchcandi_apport_par."%'\n" : "";
+$filter .= (!empty($srchcandi_apport_par)) ? " AND apport_par like '%".recrutement_sql_like($srchcandi_apport_par)."%'\n" : "";
 $filter .= (!empty($srchcandi_poste)) ? " AND poste = ".$srchcandi_poste."\n" : "";
 $filter .= (!empty($srchcandi_salaire_demande)) ? " AND salaire_demande = ".$srchcandi_salaire_demande."\n" : "";
 $filter .= (!empty($srchcandi_salaire_propose)) ? " AND salaire_propose = ".$srchcandi_salaire_propose."\n" : "";
-$filter .= (!empty($srchcandi_resume)) ? " AND resume like '%".$srchcandi_resume."%'\n" : "";
+$filter .= (!empty($srchcandi_resume)) ? " AND resume like '%".recrutement_sql_like($srchcandi_resume)."%'\n" : "";
 $filter .= (!empty($srchcandi_date_disponible)) ? " AND CAST(date_disponible as date) =  '".$srchcandi_date_disponible."'\n" : "";
 $filter .= (!empty($srchcandi_etiquettes)) ? " AND Tag IN (".$srchcandi_etiquettes.")" : "";
 
@@ -174,17 +172,17 @@ $morejs  = array();
 llxHeader(array(), $modname,'','','','',$morejs,0,0);
 
 
-print_fiche_titre($modname);
+print load_fiche_titre($modname);
 // print_barre_liste($modname, $page, $_SERVER["PHP_SELF"], "", $sortfield, $sortorder, "", $nbrtotal, $nbrtotalnofiltr);
 
-print '<form method="POST" action="'.$_SERVER["PHP_SELF"].'">'."\n";
+print '<form method="POST" action="'.dol_escape_htmltag($_SERVER["PHP_SELF"]).'"><input type="hidden" name="token" value="'.newToken().'">'."\n";
 // print_barre_liste($modname, $page, $_SERVER["PHP_SELF"], "", $sortfield, $sortorder, "", $num, $nbrtotal);
 
 print '<input type="hidden" name="sortfield" value="'.$sortfield.'" id="sortfield_">';
 print '<input type="hidden" name="sortorder" value="'.$sortorder.'" id="sortorder_">';
 print '<input type="hidden" name="limit" value="'.$limit.'" id="limit_">';
 print '<input type="hidden" name="offset" value="'.$offset.'" id="offset_">';
-print '<input type="hidden" name="filter" value="'.$filter.'" id="filter_">';
+print '<input type="hidden" name="filter" value="'.dol_escape_htmltag($filter).'" id="filter_">';
 
 
 
@@ -230,7 +228,7 @@ print '<div class="fichecenter">';
 
 	        print '<tr>';
 	            print '<td >'.$langs->trans('email').'</td>';
-	            print '<td ><input type="text" class="" value="'.$srchpost_email.'" style="width:97%; padding:8px 0px 8px 8px;" name="srchpost_email" autocomplete="off"/>';
+	            print '<td ><input type="text" class="" value="'.dol_escape_htmltag($srchpost_email).'" style="width:97%; padding:8px 0px 8px 8px;" name="srchpost_email" autocomplete="off"/>';
 	            print '</td>';
 	        print '</tr>';
 
@@ -276,7 +274,7 @@ print '<div class="fichecenter">';
 	            }
 	            print '<tr>';
 	                print '<td >'.$langs->trans('date_pr_empbouche').'</td>';
-	            	print '<td ><input type="text" name="srchpost_date" value="'.$date.'" class="datepickerncon" id="date" ></td>';
+	            	print '<td ><input type="text" name="srchpost_date" value="'.dol_escape_htmltag($date).'" class="datepickerncon" id="date" ></td>';
 	            print '</tr>';
 	            print '<tr>';
 	                print '<td >'.$langs->trans('Status').'</td>';
@@ -347,9 +345,9 @@ print '<table class="border nc_table_" width="100%">';
 	                    	if(in_array($etap->rowid, $srchcandi_etape))
 	                    		$chkd = "checked";
                 		}
-                        $etapecandid .= '<input type="checkbox" id="'.$etap->rowid.'" '.$chkd.' style="display:none;" value="'.$etap->rowid.'" name="srchcandi_etape[]" class="etapes">';
+                        $etapecandid .= '<input type="checkbox" id="'.(int) $etap->rowid.'" '.$chkd.' style="display:none;" value="'.(int) $etap->rowid.'" name="srchcandi_etape[]" class="etapes">';
                         $etapecandid .= ' <span class="radio"></span>';
-                        $etapecandid .= '<span style="font-size:14px"> '.$langs->trans($etap->label).'</span>';
+                        $etapecandid .= '<span style="font-size:14px"> '.dol_escape_htmltag($langs->trans($etap->label)).'</span>';
                     $etapecandid .= '</label>';
 
 
@@ -368,7 +366,7 @@ print '<table class="border nc_table_" width="100%">';
             print $langs->trans('sujet')."<br>";
             print '</td >';
             print '<td colspan="3" class="">';
-            print '<input type="text" class="" id="sujet" value="'.$srchcandi_sujet.'" style="padding:8px 0px 8px 8px; width:calc(100% - 15px)" name="srchcandi_sujet"  autocomplete="off"/>';
+            print '<input type="text" class="" id="sujet" value="'.dol_escape_htmltag($srchcandi_sujet).'" style="padding:8px 0px 8px 8px; width:calc(100% - 15px)" name="srchcandi_sujet"  autocomplete="off"/>';
             print '</td >';
         print '</tr>';
         print '<tr>';
@@ -376,7 +374,7 @@ print '<table class="border nc_table_" width="100%">';
             print $langs->trans('nom_candidat')."<br>";
             print '</td >';
             print '<td colspan="" class="">';
-            print '<input type="text" class="" id="nom_candidat" value="'.$srchcandi_nom.'" style="padding:8px 0px 8px 8px; width:80%" name="srchcandi_nom"  autocomplete="off"/>';
+            print '<input type="text" class="" id="nom_candidat" value="'.dol_escape_htmltag($srchcandi_nom).'" style="padding:8px 0px 8px 8px; width:80%" name="srchcandi_nom"  autocomplete="off"/>';
             print '</td>';
             print '<td colspan="" class="" style="width: 125px;">';
             print $langs->trans('Tag');
@@ -406,17 +404,17 @@ print '<div class="fichecenter" >';
 
                 print '<tr>';
                     print '<td style="text-align:left;">'.$langs->trans('email_contact').'</td>';
-                    print '<td ><input type="text" class="" id="email" style="width:60%;min-width:150px; padding:8px 0px 8px 8px;" name="srchcandi_email" value="'.$srchcandi_email.'" autocomplete="off"/></td>';
+                    print '<td ><input type="text" class="" id="email" style="width:60%;min-width:150px; padding:8px 0px 8px 8px;" name="srchcandi_email" value="'.dol_escape_htmltag($srchcandi_email).'" autocomplete="off"/></td>';
                 print '</tr>';
 
                 print '<tr>';
                     print '<td style="text-align:left;">'.$langs->trans('tel').'</td>';
-                    print '<td ><input type="text" class="" id="tel" style="width:60%;min-width:150px; padding:8px 0px 8px 8px;" name="srchcandi_tel" value="'.$srchcandi_tel.'" autocomplete="off"/></td>';
+                    print '<td ><input type="text" class="" id="tel" style="width:60%;min-width:150px; padding:8px 0px 8px 8px;" name="srchcandi_tel" value="'.dol_escape_htmltag($srchcandi_tel).'" autocomplete="off"/></td>';
                 print '</tr>';
 
                 print '<tr>';
                     print '<td style="text-align:left;">'.$langs->trans('mobile').'</td>';
-                    print '<td ><input type="text" class="" id="mobile" style="width:60%;min-width:150px; padding:8px 0px 8px 8px;" name="srchcandi_mobile" value="'.$srchcandi_mobile.'" autocomplete="off"/></td>';
+                    print '<td ><input type="text" class="" id="mobile" style="width:60%;min-width:150px; padding:8px 0px 8px 8px;" name="srchcandi_mobile" value="'.dol_escape_htmltag($srchcandi_mobile).'" autocomplete="off"/></td>';
                 print '</tr>';
 
                 print '<tr>';
@@ -436,7 +434,7 @@ print '<div class="fichecenter" >';
                 print '<tr>';
                     print '<td style="text-align:left;" class=" firsttd200px">'.$langs->trans('responsable_candidature').'</td>';
                     print '<td style="">';
-                    print $JobPosition->select_user($srchcandi_departement,'srchcandi_responsable');
+                    print $JobPosition->select_user($srchcandi_responsable,'srchcandi_responsable');
                     print '</td>';
                 print '</tr>';
 
@@ -463,7 +461,7 @@ print '<div class="fichecenter" >';
                                     $clscolor = "redbg";
                             }
                             print '<div class="txt appreciationdetail '.$clscolor.'">';
-                                print $status[$srchcandi_appreciation];
+                                print isset($status[$srchcandi_appreciation]) ? $status[$srchcandi_appreciation] : '';
                             print '</div>';
                         print '</div>';
                     print '</td>';
@@ -479,7 +477,7 @@ print '<div class="fichecenter" >';
 
                 print '<tr>';
                     print '<td style="text-align:left;">'.$langs->trans('apport_par').'</td>';
-                    print '<td style=""><input type="text" name="srchcandi_apport_par" value="'.$srchcandi_apport_par.'" style="width:100%;" ></td>';
+                    print '<td style=""><input type="text" name="srchcandi_apport_par" value="'.dol_escape_htmltag($srchcandi_apport_par).'" style="width:100%;" ></td>';
                 print '</tr>';
             print '</tbody>';
         print '</table>';
@@ -515,7 +513,7 @@ print '<div class="fichecenter postandcontrat">';
                 }
                 print '<tr>';
                     print '<td >'.$langs->trans('date_depot').'</td>';
-                    print '<td ><input type="text" name="srchcandi_date_depot" value="'.$date_depot.'" class="datepickerncon" ></td>';
+                    print '<td ><input type="text" name="srchcandi_date_depot" value="'.dol_escape_htmltag($date_depot).'" class="datepickerncon" ></td>';
                 print '</tr>';
 
 
@@ -550,7 +548,7 @@ print '<div class="fichecenter postandcontrat">';
                 print '<tr>';
                     print '<td style="text-align:left;">'.$langs->trans('date_disponible').'</td>';
                     print '<td>';
-                        print '<input type="text" class="datepickerncon" value="'.$date_disponible.'" name="srchcandi_date_disponible" autocomplete="off" >';
+                        print '<input type="text" class="datepickerncon" value="'.dol_escape_htmltag($date_disponible).'" name="srchcandi_date_disponible" autocomplete="off" >';
                     print '</td>';
                 print '</tr>';
 
@@ -571,7 +569,7 @@ print '<table class="border nc_table_" width="100%">';
         print '<tr>';
             print '<td style="width:180px;text-align:left;" >'.$langs->trans('resume').'</td>';
             print '<td >';
-                print '<textarea name="srchcandi_resume" style="width:calc(100% - 8px);">'.$srchcandi_resume.'</textarea>';
+                print '<textarea name="srchcandi_resume" style="width:calc(100% - 8px);">'.dol_escape_htmltag($srchcandi_resume, 0, 1).'</textarea>';
             print '</td>';
         print '</tr>';
     print '</tbody>';
@@ -613,19 +611,31 @@ print '</div>';
 
 print '</form>';
 
-$options = "&srchpost_label=".$srchpost_label."&srchpost_departement=".$srchpost_departement."&srchpost_lieu=".$srchpost_lieu."&srchpost_email=".$srchpost_email."&srchpost_date=".$srchpost_date."&srchpost_status=".$srchpost_status."&srchpost_nb_nouveauemploye=".$srchpost_nb_nouveauemploye."&srchpost_responsable_RH=".$srchpost_responsable_RH."&srchpost_responsable_recrutement=".$srchpost_responsable_recrutement;
-
-$options .= "&srchcandi_sujet=".$srchcandi_sujet."&srchcandi_etape=".$srchcandi_etape."&srchcandi_nom=".$srchcandi_nom."&srchcandi_niveau=".$srchcandi_niveau."&srchcandi_contact=".$srchcandi_contact."&srchcandi_email=".$srchcandi_email."&srchcandi_tel=".$srchcandi_tel."&srchcandi_mobile=".$srchcandi_mobile."&srchcandi_origine=".$srchcandi_origine."&srchcandi_poste=".$srchcandi_poste."&srchcandi_resume=".$srchcandi_resume."&srchcandi_date_depot=".$srchcandi_date_depot."&srchcandi_responsable=".$srchcandi_responsable."&srchcandi_departement=".$srchcandi_departement."&srchcandi_appreciation=".$srchcandi_appreciation."&srchcandi_apport_par=".$srchcandi_apport_par."&srchcandi_salaire_demande=".$srchcandi_salaire_demande."&srchcandi_salaire_propose=".$srchcandi_salaire_propose."&srchcandi_date_disponible=".$srchcandi_date_disponible."&etiq=".$etiq;
+$options = http_build_query(array(
+	'srchpost_label' => $srchpost_label, 'srchpost_departement' => $srchpost_departement, 'srchpost_lieu' => $srchpost_lieu,
+	'srchpost_email' => $srchpost_email, 'srchpost_date' => $date, 'srchpost_status' => $srchpost_status,
+	'srchpost_nb_nouveauemploye' => $srchpost_nb_nouveauemploye, 'srchpost_responsable_RH' => $srchpost_responsable_RH,
+	'srchpost_responsable_recrutement' => $srchpost_responsable_recrutement,
+	'srchcandi_sujet' => $srchcandi_sujet, 'srchcandi_nom' => $srchcandi_nom, 'srchcandi_niveau' => $srchcandi_niveau,
+	'srchcandi_contact' => $srchcandi_contact, 'srchcandi_email' => $srchcandi_email, 'srchcandi_tel' => $srchcandi_tel,
+	'srchcandi_mobile' => $srchcandi_mobile, 'srchcandi_origine' => $srchcandi_origine, 'srchcandi_poste' => $srchcandi_poste,
+	'srchcandi_resume' => $srchcandi_resume, 'srchcandi_date_depot' => $date_depot, 'srchcandi_responsable' => $srchcandi_responsable,
+	'srchcandi_departement' => $srchcandi_departement, 'srchcandi_appreciation' => $srchcandi_appreciation,
+	'srchcandi_apport_par' => $srchcandi_apport_par, 'srchcandi_salaire_demande' => $srchcandi_salaire_demande,
+	'srchcandi_salaire_propose' => $srchcandi_salaire_propose, 'srchcandi_date_disponible' => $date_disponible,
+));
+foreach ((array) $srchcandi_etape as $etapeid) $options .= '&srchcandi_etape%5B%5D='.(int) $etapeid;
+foreach ((array) $etiq as $etiqid) $options .= '&srchcandi_etiquettes%5B%5D='.(int) $etiqid;
 
 
 $modname = $langs->trans("recru_result_of_search");
-print_barre_liste($modname, $page, $_SERVER["PHP_SELF"], $options, $sortfield, $sortorder, "", $nbrtotal, $nbrtotalnofiltr);
+print_barre_liste($modname, $page, dol_escape_htmltag($_SERVER["PHP_SELF"]), $options, $sortfield, $sortorder, "", $nbrtotal, $nbrtotalnofiltr);
 
-print '<form method="get" action="'.$_SERVER["PHP_SELF"].'">'."\n";
+print '<form method="get" action="'.dol_escape_htmltag($_SERVER["PHP_SELF"]).'">'."\n";
 print '<input name="pagem" type="hidden" value="'.$page.'">';
 print '<input name="offsetm" type="hidden" value="'.$offset.'">';
 print '<input name="limitm" type="hidden" value="'.$limit.'">';
-print '<input name="filterm" type="hidden" value="'.$filter.'">';
+print '<input name="filterm" type="hidden" value="'.dol_escape_htmltag($filter).'">';
 // print '<input name="id_cv" type="hidden" value="'.$id_ecv.'">';
 
 // print '<div style="float: right; margin: 8px;">';
@@ -652,34 +662,51 @@ print '</thead>';
 print '<tbody>';
 $colspn = 7;
 if (count($Candidate->rows) > 0) {
+	// Prechargement hors boucle (aucune requete SQL dans la boucle d'affichage)
+	$map_etape = array();
+	foreach ((array) $etapes->rows as $stagerow) $map_etape[(int) $stagerow->rowid] = $stagerow;
+	$ids_user = array(); $ids_contact = array(); $ids_dep = array();
+	foreach ((array) $Candidate->rows as $candrow) {
+		if ((int) $candrow->responsable > 0) $ids_user[(int) $candrow->responsable] = (int) $candrow->responsable;
+		if ((int) $candrow->contact > 0) $ids_contact[(int) $candrow->contact] = (int) $candrow->contact;
+		if ((int) $candrow->Department > 0) $ids_dep[(int) $candrow->Department] = (int) $candrow->Department;
+	}
+	$map_user = recrutement_fetch_users($ids_user);
+	$map_contact = recrutement_fetch_contacts($ids_contact);
+	$map_dep = array();
+	if (!empty($ids_dep)) {
+		$DepartmentPreload = new departements($db);
+		$DepartmentPreload->fetchAll('', '', 0, 0, ' AND rowid IN ('.implode(',', $ids_dep).')');
+		foreach ((array) $DepartmentPreload->rows as $deprow) $map_dep[(int) $deprow->rowid] = $deprow;
+	}
+	$bc = array(0 => 'class="impair"', 1 => 'class="pair"');
 	for ($i=0; $i < count($Candidate->rows) ; $i++) {
 		$var = !$var;
 		$item = $Candidate->rows[$i];
 
-    	$responsable = new User($db);
-		$contact = new Contact($db);
-		$etapes = new CandidateStage($db);
-		$Department = new departements($db);
-    	$responsable->fetch($item->responsable);
-
+    	$responsable = isset($map_user[(int) $item->responsable]) ? $map_user[(int) $item->responsable] : null;
+		$contact = isset($map_contact[(int) $item->contact]) ? $map_contact[(int) $item->contact] : null;
+		$etap = isset($map_etape[(int) $item->etape]) ? $map_etape[(int) $item->etape] : null;
+		$dep = isset($map_dep[(int) $item->Department]) ? $map_dep[(int) $item->Department] : null;
+    	
 		print '<tr '.$bc[$var].' >';
-    		print '<td align="center" style=""><a href="'.dol_buildpath('/sghr/recruitment/candidates/card.php?id='.$item->rowid,2).'" >';
-    			print $item->sujet;
+    		print '<td align="center" style=""><a href="'.dol_buildpath('/sghr/recruitment/candidates/card.php?id='.(int) $item->rowid,2).'" >';
+    			print dol_escape_htmltag($item->sujet);
     		print '</a></td>';
-    		print '<td align="center">'.$item->nom.'</td>';
+    		print '<td align="center">'.dol_escape_htmltag($item->nom).'</td>';
     		print '<td align="center">';
     			if($item->contact){
-    				$contact->fetch($item->contact);
-    				// print $contact->firstname.' '.$contact->lastname;
-    				print $contact->getNomUrl(1);
+    				    				// print $contact->firstname.' '.$contact->lastname;
+    				print $contact ? $contact->getNomUrl(1) : '';
     			}
     		print '</td>';
-    		print '<td align="center">'.$langs->trans($item->niveau).'</td>';
+    		print '<td align="center">'.dol_escape_htmltag($langs->trans($item->niveau)).'</td>';
     		print '<td align="left" class="etat">';
     			// if($item->etape && $item->refuse ==0){
-    				$etapes->fetch($item->etape);
-    				print'<span style="background-color:'.$etapes->color.';color:white;padding:0 15px;"></span>&nbsp;&nbsp;';
-    				print $langs->trans($etapes->label);
+    				if ($etap) {
+    				print'<span style="background-color:'.dol_escape_htmltag($etap->color).';color:white;padding:0 15px;"></span>&nbsp;&nbsp;';
+    				print dol_escape_htmltag($langs->trans($etap->label));
+			}
     			// }
     			// if($item->refuse ==1){
     			// 	print'<span style="background-color:#ff5858;color:white;padding:0 15px;"></span>&nbsp;&nbsp;';
@@ -690,13 +717,12 @@ if (count($Candidate->rows) > 0) {
     				// print'<span style="background-color:white;color:white;padding:0 15px;"></span>&nbsp;&nbsp;';
     			}
     		print '</td>';
-    		print '<td align="center" style="">'.$responsable->getNomUrl(0).'</td>';
+    		print '<td align="center" style="">'.($responsable ? $responsable->getNomUrl(0) : '').'</td>';
     		
 
     		print '<td align="center" style="">';
-	    		if($item->Department){
-	    			$Department->fetch($item->Department);
-	    			print '<a href="'.dol_buildpath('/sghr/recruitment/departments/card.php?id='.$item->Department,2).'" >'.$Department->label.'</a>';
+	    		if($dep){
+	    				    			print '<a href="'.dol_buildpath('/sghr/recruitment/departments/card.php?id='.(int) $item->Department,2).'" >'.dol_escape_htmltag($dep->label).'</a>';
 	    		}
     		print '</td>';
     		

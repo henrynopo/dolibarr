@@ -5,6 +5,16 @@ if (! $res && file_exists("../../../../main.inc.php")) $res=@include("../../../.
 if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../../../../main.inc.php"); // sghr deeper
 if (! $res && file_exists("../../main.inc.php")) $res=@include("../../main.inc.php");       // For root directory
 if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main.inc.php"); // For "custom" 
+if (! $res) { die('Include of main fails'); }
+dol_include_once('/sghr/lib/sghr.lib.php');
+if (!isModEnabled('sghr') || empty($user->id) || $user->socid > 0 || (!$user->admin && !sghr_user_has_right($user, 'rec->read'))) accessforbidden();
+
+// No sort on the kanban by default (empty sort field = stored order); a requested one must be a real column of the Candidate table
+$candidate_sortfields = array('rowid', 'sujet', 'nom', 'prenom', 'email', 'tel', 'mobile', 'poste', 'contact', 'etape', 'employe', 'refuse', 'date_depot', 'responsable', 'Department');
+$sortfield = GETPOST('sortfield', 'aZ09');
+$sortfield = in_array($sortfield, $candidate_sortfields, true) ? $sortfield : '';
+$sortorder = preg_match('/^(asc|desc)$/i', GETPOST('sortorder', 'aZ09')) ? strtoupper(GETPOST('sortorder', 'aZ09')) : 'DESC';
+$filter = '';
 
 require_once DOL_DOCUMENT_ROOT.'/core/lib/admin.lib.php';
 dol_include_once('/sghr/recruitment/class/JobPosition.class.php');
@@ -20,6 +30,7 @@ require_once DOL_DOCUMENT_ROOT.'/contact/class/contact.class.php';
 $modname = $langs->trans("Candidate");
 
 $langs->load('recruitment@sghr');
+$langs->load('sghr@sghr');
 
 $etapes         = new CandidateStage($db);
 $Candidate   = new Candidate($db);
@@ -27,31 +38,31 @@ $candidatures2  = new Candidate($db);
 $employe        = new User($db);
 $etiquette      = new Tag($db);
 $JobPosition         = new JobPosition($db);
-$selectyear         = GETPOST('selectyear');
+$selectyear         = (int) GETPOST('selectyear', 'int');
+$request_method = isset($_SERVER['REQUEST_METHOD']) ? $_SERVER['REQUEST_METHOD'] : '';
 
 if (!empty($selectyear) && $selectyear != -1 ) {
-  $filter .= " AND YEAR(date_depot) = '".$selectyear."'";
-}
-elseif($selectyear == -1){
-  $filter.='';
+  // $selectyear is an int: year filter of the list (the entity filter is added by Candidate::fetchAll())
+  $filter .= " AND YEAR(date_depot) = ".(int) $selectyear;
 }
 
 $gridorlist = '';
-if(isset($_GET['gridorlist'])){
-  if ($_GET['gridorlist'] == "GRID") {
-    $res = dolibarr_set_const($db, 'RECRUTEMENT_OPTION_CHOOSE_GRIDORLIST', 'GRID', 'chaine', 0, '', $conf->entity);
-    $gridorlist = "GRID";
-  } else {
-    $res = dolibarr_set_const($db, 'RECRUTEMENT_OPTION_CHOOSE_GRIDORLIST', 'LIST', 'chaine', 0, '', $conf->entity);
-    $gridorlist = "LIST";
+// The view-mode switch changes a constant shared by every user of the entity: only a user allowed to write
+// candidatures changes it, through a POST carrying the CSRF token (the two forms of the toolbar); otherwise
+// (read-only user, GET, missing or bad token, unexpected value) the stored value is kept.
+$canChooseView = ($user->admin || sghr_user_has_right($user, 'rec->write'));
+$viewAsked = ($canChooseView && $request_method === 'POST' && verifyToken(GETPOST('token', 'aZ09'))) ? GETPOST('gridorlist', 'aZ09', 2) : '';
+if ($viewAsked === 'GRID' || $viewAsked === 'LIST') {
+  $res = dolibarr_set_const($db, 'RECRUTEMENT_OPTION_CHOOSE_GRIDORLIST', $viewAsked, 'chaine', 0, '', $conf->entity);
+  $gridorlist = $viewAsked;
   } 
-}else{
-  if(dolibarr_get_const($db,'RECRUTEMENT_OPTION_CHOOSE_GRIDORLIST',$conf->entity))
-    $gridorlist = dolibarr_get_const($db,'RECRUTEMENT_OPTION_CHOOSE_GRIDORLIST',$conf->entity);
+else{
+  $gridorlist = (string) dolibarr_get_const($db, 'RECRUTEMENT_OPTION_CHOOSE_GRIDORLIST', $conf->entity);
 }
 
 if ($gridorlist == "LIST"){
     header('Location: '.dol_buildpath('/sghr/recruitment/candidates/index.php',2));
+    exit;
 }
 
 $limit  = $conf->liste_limit+1;
@@ -68,12 +79,25 @@ $nbrtotalnofiltr = $candidatures2->fetchAll();
 
 $arretiquette = $etiquette->getEtiquetteByRowid();
 
+// Labels of the job positions of the listed candidatures, loaded in one query (no query inside the kanban loops)
+$ids_poste = array();
+for ($i = 0; $i < count($Candidate->rows); $i++) {
+  if ((int) $Candidate->rows[$i]->poste > 0) $ids_poste[(int) $Candidate->rows[$i]->poste] = (int) $Candidate->rows[$i]->poste;
+}
+$map_poste = array();
+if (count($ids_poste)) {
+  $resqlPostes = $db->query("SELECT rowid, label FROM ".MAIN_DB_PREFIX."JobPosition WHERE entity = ".(int) $conf->entity." AND rowid IN (".implode(',', $ids_poste).")");
+  while ($resqlPostes && $objPoste = $db->fetch_object($resqlPostes)) $map_poste[(int) $objPoste->rowid] = $objPoste->label;
+  if ($resqlPostes) $db->free($resqlPostes);
+}
+
 // print_r($arretiquette);
 
 $morejs  = array();
 llxHeader(array(), $modname,'','','','',$morejs,0,0);
 
-print_barre_liste($modname, $page, $_SERVER["PHP_SELF"], "", $sortfield, $sortorder, "", $nbrtotal, $nbrtotalnofiltr);
+// The bar and the filter form link back to this page only (never to $_SERVER['PHP_SELF'], the browser can make it point anywhere)
+print_barre_liste($modname, (int) $page, 'kanban.php', "", $sortfield, $sortorder, "", (int) $nbrtotal, (int) $nbrtotalnofiltr);
 // print_barre_liste($modname, $page, $_SERVER["PHP_SELF"], "", $sortfield, $sortorder, "", $nbrtotal, $nbrtotalnofiltr,'',0,'','',$limit);
 
 
@@ -84,27 +108,39 @@ print '<script type="text/javascript" src="'.dol_buildpath('/sghr/recruitment/ca
 print '<script type="text/javascript" src="'.dol_buildpath('/sghr/recruitment/candidates/js/jqxkanban.js',2).'"></script>';
 print '<script type="text/javascript" src="'.dol_buildpath('/sghr/recruitment/candidates/js/jqxdata.js',2).'"></script>';
 
-print '<form method="get" action="'.$_SERVER["PHP_SELF"].'" class="kanban_recrut">'."\n";
+// View switch: the two POST forms (token and asked view inside) stand outside the filter form below, the icon
+// buttons of the toolbar submit them through their form attribute. They are not printed for a user who may not
+// change the shared constant (the switch is then hidden).
+if ($canChooseView) {
+  print '<form id="sghrviewlist" method="post" action="index.php" style="display:none;"><input type="hidden" name="token" value="'.newToken().'"><input type="hidden" name="gridorlist" value="LIST"></form>';
+  print '<form id="sghrviewgrid" method="post" action="kanban.php" style="display:none;"><input type="hidden" name="token" value="'.newToken().'"><input type="hidden" name="gridorlist" value="GRID"></form>';
+}
+print '<form method="get" action="kanban.php" class="kanban_recrut">'."\n";
   print '<div style="float: left; margin-bottom: 8px; width:100%;">';
       print '<div style="width:10%; float:left;" >';
-          print '<a class="icon_list" data-type="list" href="'.dol_buildpath('/sghr/recruitment/candidates/index.php?gridorlist=LIST',2).'"> <img  src="'.dol_buildpath('/sghr/recruitment/img/list.png',2).'" style="height:30px" id="list" ></a>';
-          print '<a class="icon_list" data-type="grid" href="'.dol_buildpath('/sghr/recruitment/candidates/kanban.php?gridorlist=GRID',2).'"> <img src="'.dol_buildpath('/sghr/recruitment/img/grip.png',2).'" style="height:30px" id="grid" ></a> ';
+          if ($canChooseView) {
+              print '<button type="submit" form="sghrviewlist" class="icon_list" data-type="list" style="border:0; background:none; padding:0;"><img src="'.dol_buildpath('/sghr/recruitment/img/list.png',2).'" style="height:30px" id="list" alt=""></button>';
+              print '<button type="submit" form="sghrviewgrid" class="icon_list" data-type="grid" style="border:0; background:none; padding:0;"><img src="'.dol_buildpath('/sghr/recruitment/img/grip.png',2).'" style="height:30px" id="grid" alt=""></button>';
+          }
       print '</div>';
 
       print '<div class="statusdetailcolorsback" style="">';
-          $etapes->fetchAll();
+          $etapes->fetchAll();    // stages of the entity (filter applied by CandidateStage::fetchAll()), loaded once for this page
           $arr_etapes=[];
-          for ($i=0; $i <count($etapes->rows); $i++) { 
+          for ($i=0; $i <count($etapes->rows); $i++) {
             $etape=$etapes->rows[$i];
-            $arr_etapes[$etape->rowid]=0;
-            for ($j=0; $j < count($Candidate->rows) ; $j++) { 
+            $arr_etapes[(int) $etape->rowid]=0;
+            // candidatures of the listed page, counted in memory (no query inside the loops)
+            for ($j=0; $j < count($Candidate->rows) ; $j++) {
               $candidat=$Candidate->rows[$j];
-              if($candidat->etape == $etape->rowid){ $arr_etapes[$etape->rowid]++; };
+              if((int) $candidat->etape == (int) $etape->rowid){ $arr_etapes[(int) $etape->rowid]++; };
             }
+              // colour of the legend: hexadecimal notation of the colour pickers only, grey otherwise
+              $etapeColor = recrutement_css_color($etape->color);
               print '<span class="statusname STATUSPROPAL_0">';
-                print '<span class="colorstatus" style="background:'.$etape->color.';"></span>';
-                print '<span class="labelstatus"><span class="counteleme">'.$arr_etapes[$etape->rowid].'</span></span>&nbsp';
-                print $langs->trans($etape->label);
+                print '<span class="colorstatus" style="background:'.($etapeColor !== '' ? $etapeColor : '#808080').';"></span>';
+                print '<span class="labelstatus"><span class="counteleme">'.$arr_etapes[(int) $etape->rowid].'</span></span>&nbsp';
+                print dol_escape_htmltag($langs->trans($etape->label));
               print '</span>';
           }
           // print_r($arr_etapes);die();
@@ -126,7 +162,7 @@ print '<form method="get" action="'.$_SERVER["PHP_SELF"].'" class="kanban_recrut
           if($key == $selectyear){
             $slctd2="selected";
           }
-          print'<option value="'.$key.'" '.$slctd2.'>'.$key.'</option>';
+          print'<option value="'.(int) $key.'" '.$slctd2.'>'.(int) $key.'</option>';
         }
       print'</select>';
       print '<input type="image" name="button_search" src="'.img_picto($langs->trans("Search"),'search.png','','',1).'" value="'.dol_escape_htmltag($langs->trans("Search")).'" title="'.dol_escape_htmltag($langs->trans("Search")).'">';
@@ -151,33 +187,38 @@ print '<div id="kanban"></div>';
              {
                  localData: [
                     <?php
-                      $etapes->fetchAll();
+                      // stages already loaded above (no second query)
                       $nb=count($etapes->rows);
                       $countrec = 0;
+                      // The kanban renders the card fields as HTML: escape for HTML first, then for the JavaScript string
+                      // (backslashes and line breaks included); a card is shown on one line
+                      $cardText = function ($value) { return dol_escape_js(dol_escape_htmltag(trim(preg_replace('/\s+/', ' ', (string) $value)), 0, 0)); };
                       for ($i=0; $i < $nb; $i++) {
                           $etape=$etapes->rows[$i] ;
-                          // $Candidate->fetchAll('','',0,0,'AND etape ='.$etape->rowid);
+                          // colour of the cards of the stage: hexadecimal notation only, grey otherwise
+                          $etapeColor = recrutement_css_color($etape->color);
+                          if ($etapeColor === '') $etapeColor = '#808080';
                           $nb_c=count($Candidate->rows);
-                          for ($j=0; $j < $nb_c; $j++) { 
+                          for ($j=0; $j < $nb_c; $j++) {
                               $candidature=$Candidate->rows[$j];
-
-                              $tag='';
-                              if($candidature->etape == $etape->rowid ){
-                                $Tag=explode(",", $candidature->Tag);
-                                $etiqarr = array();
-                                if($Tag){
-                                  foreach($Tag as $key){
-                                      $tag .= $langs->trans($arretiquette[$key]['label']).":".$arretiquette[$key]['color'].",";
-                                  }
+                              if((int) $candidature->etape == (int) $etape->rowid ){
+                                // Tags of the candidature: a comma separated list of dictionary rowids (rows loaded in one query before
+                                // the loop). The kanban renders each "label:colour" keyword with the colour in a style attribute: a label
+                                // never carries the two separators, the colour must be a hexadecimal notation (empty and unknown entries are skipped)
+                                $tagItems = array();
+                                foreach(explode(",", (string) $candidature->Tag) as $tagId){
+                                    $tagId = (int) $tagId;
+                                    if ($tagId <= 0 || !isset($arretiquette[$tagId])) continue;
+                                    $tagColor = recrutement_css_color($arretiquette[$tagId]['color']);
+                                    $tagItems[] = str_replace(array(':', ','), ' ', $langs->trans($arretiquette[$tagId]['label'])).($tagColor !== '' ? ':'.$tagColor : '');
                                 }
-                                $tag = trim($tag,",");
-                                // $sujet =  trim(preg_replace('/\s+/', ' ', (addslashes($candidature->sujet))));
-                                $sujet =  trim(preg_replace('/\s+/', ' ', (addslashes($candidature->nom.' '.$candidature->prenom))));
-                                $email =  trim(preg_replace('/\s+/', ' ', (addslashes($candidature->email))));
-                                $JobPosition->fetch($candidature->poste);
-                                $poste =  trim(preg_replace('/\s+/', ' ', (addslashes($JobPosition->label))));
+                                $tag = $cardText(implode(",", $tagItems));
+                                $sujet =  $cardText($candidature->nom.' '.$candidature->prenom);
+                                $email =  $cardText($candidature->email);
+                                // label taken from the array loaded in one query before the loop (no query inside it); unknown job: no label
+                                $poste =  $cardText(isset($map_poste[(int) $candidature->poste]) ? $map_poste[(int) $candidature->poste] : '');
 
-                                print '{ id: "'.$candidature->rowid.'", state: "etape_'.$etape->rowid.'", label: "<b>'.$sujet.'</b><br><span class=\'poste\'>'.$poste.'</span><br><span class=\'email\'>'.$email.'</span>", tags: "'.$tag.'", hex: "'.$etape->color.'", resourceId: '.$candidature->rowid.' },';
+                                print '{ id: "'.(int) $candidature->rowid.'", state: "etape_'.(int) $etape->rowid.'", label: "<b>'.$sujet.'</b><br><span class=\'poste\'>'.$poste.'</span><br><span class=\'email\'>'.$email.'</span>", tags: "'.$tag.'", hex: "'.$etapeColor.'", resourceId: '.(int) $candidature->rowid.' },';
                                 $countrec++;
 
                               }
@@ -195,28 +236,34 @@ print '<div id="kanban"></div>';
                 {
                     localData: [
                         <?php
+                            // candidatures of the entity without the year filter: one load for the resources (no query inside the loop below)
                             $Candidate->fetchAll('','',0,0,'');
+                            $idsResponsable = array();
+                            for ($j = 0; $j < count($Candidate->rows); $j++) if ((int) $Candidate->rows[$j]->responsable > 0) $idsResponsable[(int) $Candidate->rows[$j]->responsable] = (int) $Candidate->rows[$j]->responsable;
+                            $map_user = recrutement_fetch_users($idsResponsable); // one entity-filtered query (no query inside the loop below)
                             $nb_c=count($Candidate->rows);
-                            for ($j=0; $j < $nb_c; $j++) { 
+                            // the kanban renders the resource name and image as HTML: escape for HTML first, then for the JavaScript string
+                            $resourceText = function ($value) { return dol_escape_js(dol_escape_htmltag($value), 0, 0); };
+                            for ($j=0; $j < $nb_c; $j++) {
                               $candidature=$Candidate->rows[$j];
-                              if($candidature->responsable){
-                                  $user_ = new User($db);
-                                  $user_->fetch($candidature->responsable);
-                                  // print $contact->firstname.' '.$contact->lastname;
-                                  $name = $langs->trans('responsable_recut').' : \n';
-                                  $name .= $langs->trans("Name").' : '.$user_->firstname.' '.$user_->lastname ;
+                              // user taken from the array loaded in one query before the loop (no query inside it); unknown user: no responsable
+                              $user_ = isset($map_user[(int) $candidature->responsable]) ? $map_user[(int) $candidature->responsable] : null;
+                              if(is_object($user_)){
+                                  $name = $resourceText($langs->trans('responsable_recut'))." : ".'\n';
+                                  $name .= $resourceText($langs->trans("Name")).' : '.$resourceText($user_->firstname.' '.$user_->lastname) ;
                                   if (! empty($user_->login))
-                                      $name.= '('.$user_->login.') \n';
-                                  else 
+                                      $name .= '('.$resourceText($user_->login).') \n';
+                                  else
                                       $name .= '\n';
                                   if (! empty($user_->email))
-                                      $name.= $langs->trans("EMail").': '.$user_->email;
+                                      $name .= $resourceText($langs->trans("EMail")).': '.$resourceText($user_->email);
                                   if (! empty($user_->admin))
-                                      $name .= '\n'.$langs->trans("Administrator").' : '.yn($user_->admin).'\n';
-                                  $src = DOL_URL_ROOT.'/viewimage.php?modulepart=userphoto&entity='.$conf->entity.'&file='.$candidature->responsable.'/'.$user_->photo.'&perm=download';
-                                  print '{ id: "'.$candidature->rowid.'", name: "'.html_entity_decode($name).'", image: "'.$src.'", common: true },';
+                                      $name .= '\n'.$resourceText($langs->trans("Administrator")).' : '.$resourceText(yn($user_->admin)).'\n';
+                                  // photo of the user (core endpoint); the stored file name is url encoded
+                                  $src = DOL_URL_ROOT.'/viewimage.php?modulepart=userphoto&entity='.(int) $conf->entity.'&file='.(int) $candidature->responsable.'/'.rawurlencode((string) $user_->photo).'&perm=download';
+                                  print '{ id: "'.(int) $candidature->rowid.'", name: "'.$name.'", image: "'.$resourceText($src).'", common: true },';
                               }else{
-                                  print '{ id: "'.$candidature->rowid.'", name: "'.$langs->trans("aucun_resp").'", image: "'.dol_buildpath('/sghr/recruitment/img/user.png',2).'", common: true },';
+                                  print '{ id: "'.(int) $candidature->rowid.'", name: "'.$resourceText($langs->trans("aucun_resp")).'", image: "'.dol_buildpath('/sghr/recruitment/img/user.png',2).'", common: true },';
                               }
                           }
                         ?>
@@ -240,12 +287,13 @@ print '<div id="kanban"></div>';
                 source: dataAdapter,
                 height: 590,
                 columns: [
-                    <?php 
-                        // $etapes->fetchAll();
+                    <?php
+                        // stages already loaded above (no second query)
                         $nb=count($etapes->rows);
-                        for ($i=0; $i < $nb; $i++) { 
+                        for ($i=0; $i < $nb; $i++) {
                             $etape=$etapes->rows[$i];
-                            print '{ text: "'.preg_replace( "/\r|\n/", "", $langs->trans($etape->label) ).'", dataField: "etape_'.$etape->rowid.'" },';
+                            // the kanban inserts the title as HTML: escaped for HTML, then for the JavaScript string
+                            print '{ text: "'.dol_escape_js(dol_escape_htmltag($langs->trans($etape->label)), 0, 0).'", dataField: "etape_'.(int) $etape->rowid.'" },';
                         }
                     ?>
                 ]
@@ -279,7 +327,7 @@ print '<div id="kanban"></div>';
                 $id_old=$id_old[1];
                 $id_new=$id_new[1];
                   $.ajax({
-                    data:{'id_candidat':$id_candidat,'id_etat':$id_new},
+                    data:{token:'<?php echo currentToken(); ?>','id_candidat':$id_candidat,'id_etat':$id_new},
                     url:"<?php echo dol_buildpath('/sghr/recruitment/candidates/info_contact.php?action_=change_etat',2); ?>",
                     type:'POST',
                     dataType: "json",

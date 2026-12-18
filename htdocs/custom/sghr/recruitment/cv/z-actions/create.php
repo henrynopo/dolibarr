@@ -1,71 +1,77 @@
 <?php
+// Fragment of a card page (included after its gate): never a direct entry point
+if (!isset($GLOBALS['db']) || !is_object($GLOBALS['db'])) die('Forbidden');
 
     if ($action == 'create' && $request_method === 'POST') {
 
 
-        $nom = GETPOST('nom');
-        $type = GETPOST('type');
-        if(GETPOST('type_')){
-            $type=GETPOST('type_');
+        $nom = GETPOST('nom', 'alpha');
+        $type = GETPOST('type', 'aZ09');
+        if(GETPOST('type_', 'aZ09')){
+            $type=GETPOST('type_', 'aZ09');
         }
+        if (!in_array($type, array('fichier', 'url'), true)) $type = 'fichier';
         $date =date('Y-m-d');
-        $poste = GETPOST('poste');
-        $id_candidature = GETPOST('candidature');
+        $poste = (int) GETPOST('poste', 'int');
+        $id_candidature = (int) GETPOST('candidature', 'int');
         $url='';
-        if(GETPOST('url')){
-            $url=GETPOST('url');
+        if(GETPOST('url', 'alpha')){
+            $url=recrutement_safe_url(GETPOST('url', 'alpha'));
         }
         $candidature->fetch($id_candidature);
         $insert = array(
-            'nom'         =>  addslashes($nom),
+            'nom'         =>  $nom,
             'type'        =>  $type,
             'date'        =>  $date,
             'fichier'     =>  trim($url),
-            'poste'       =>  $candidature->poste,
+            'poste'       =>  (int) $candidature->poste,
             'candidature' =>  $id_candidature,
-            'entity' =>  $conf->entity,
+            'entity' =>  (int) $conf->entity,
         );
         // print_r($insert);die();
-        $avance = $cv->create(1,$insert);
+        $avance = $cv->create(0,$insert);
         $cv->fetch($avance);
         // If no SQL error we redirect to the request card
         if ($avance > 0 ) {
 
             $TFile = $_FILES['document'];
-            if($TFile['name']){
-                
-                $upload_dir = $conf->recrutement->dir_output.'/Candidate/'.$id_candidature.'/cv/'.$avance.'/';
-                if (dol_mkdir($upload_dir) >= 0)
-                {
-                    $destfull = $upload_dir.$TFile['name'];
-                    $info = pathinfo($destfull);
-                    $filname = dol_sanitizeFileName($TFile['name']);
-                    $fichier = ['fichier' => $filname];
-                    $destfull   = $info['dirname'].'/'.$filname;
+            if (!empty($TFile['name'])) {
 
-                    $destfull   = dol_string_nohtmltag($destfull);
+                // Upload durci : nom de fichier filtre + liste blanche d'extensions (aucun script/executable), dossier cree sous le repertoire de donnees de l'entite
+                $upload_dir = sghr_legacy_data_dir('recrutement').'/Candidate/'.(int) $id_candidature.'/cv/'.(int) $avance.'/';
+                $filname = recrutement_upload_filename($TFile['name']);
+                if ($filname === '') {
+                    setEventMessages($langs->trans('ErrorBadParameters'), null, 'errors');
+                } elseif ($TFile['error'] !== UPLOAD_ERR_OK || !is_uploaded_file($TFile['tmp_name'])) {
+                    setEventMessages($langs->trans('ErrorFileSizeTooLarge'), null, 'errors');
+                } elseif (dol_mkdir($upload_dir) >= 0) {
+                    $destfull = $upload_dir.$filname;
 
                     $resupload  = dol_move_uploaded_file($TFile['tmp_name'], $destfull, 0, 0, $TFile['error'], 0);
-                    $cv->update($avance,$fichier);
+                    if ($resupload > 0) {
+                        $cv->update($avance, array('fichier' => $filname));
+                    } else {
+                        setEventMessages($langs->trans('ErrorFailedToSaveFile'), null, 'errors');
+                    }
                 }
             }
 
-            header('Location: ./card.php?id='. $avance.'&action=edit&candidature='.$id_candidature);
+            header('Location: ./card.php?id='. (int) $avance.'&action=edit&candidature='.(int) $id_candidature);
             exit;
-        } 
+        }
         else {
-            header('Location: card.php?action=request&error=SQL_Create&msg='.$recrutement->error);
+            header('Location: card.php?action=request&error=SQL_Create&msg='.urlencode(is_array($cv->errors) ? implode(',', $cv->errors) : (string) $cv->error));
             exit;
         }
     }
 
     if($action == "add"){
-        $poste=GETPOST('poste');
-        $candidature=GETPOST('candidature');
-        print '<form method="post" action="'.$_SERVER["PHP_SELF"].'" enctype="multipart/form-data" >';
+        $poste = (int) GETPOST('poste', 'int');
+        $candidature=(int) GETPOST('candidature', 'int');
+        print '<form method="post" action="'.dol_escape_htmltag($_SERVER["PHP_SELF"]).'" enctype="multipart/form-data" ><input type="hidden" name="token" value="'.newToken().'">';
 
         print '<input type="hidden" name="action" value="create" />';
-        print '<input type="hidden" name="page" value="'.$page.'" />';
+        print '<input type="hidden" name="page" value="'.(int) $page.'" />';
         print '<input type="hidden" name="poste" value="'.$poste.'" />';
         print '<input type="hidden" name="candidature" value="'.$candidature.'" />';
         print '<table class="border nc_table_" width="100%">';
@@ -108,7 +114,7 @@
                 print '<br>';
                 print '<input type="submit" value="'.$langs->trans('Validate').'" name="bouton" class="butAction inpt_submit" style="display:none;" />';
                 print '<a class="butAction" id="validatesumitbutton">'.$langs->trans('Validate').'</a>';
-                print '<a href="./index.php?page='.$page.'&candidature='.$candidature.'" class="butAction">'.$langs->trans('Cancel').'</a>';
+                print '<a href="./index.php?page='.(int) $page.'&candidature='.(int) $candidature.'" class="butAction">'.$langs->trans('Cancel').'</a>';
             print '</tr>';
             print '</table>';
 

@@ -22,6 +22,11 @@
  * the new ones do not collide, including the re-approval and multi-employee cases.
  */
 
+// Command line only: never executable through the web server
+if (PHP_SAPI !== 'cli') {
+	die('This script is a command line verification tool.');
+}
+
 define('DOL_DOCUMENT_ROOT', realpath(__DIR__.'/../../..'));
 define('MAIN_DB_PREFIX', 'llx_');
 

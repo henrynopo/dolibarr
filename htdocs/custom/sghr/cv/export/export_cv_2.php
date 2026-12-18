@@ -1,4 +1,5 @@
 <?php
+if (!isset($GLOBALS['db']) || !is_object($GLOBALS['db'])) die('Forbidden');
 
 
 // $elaboration_pv->fetch($id);
@@ -150,9 +151,12 @@ $html.='<table class="info_user" style="width:100%">';
                         $html.='<td style="width:5%;"></td><td style="width:90%;" align="left" style="color:#55acee;" ><br><br><strong style="font-size:16px">'.$langs->trans("ecv_competences").':</strong></td>'; 
                     $html.='</tr>';
 
+                    $skillById = cvFetchSkillsById($db, $CvSkill->rows);
                     foreach ($CvSkill->rows as $val) {
-                        $Skill->fetch($val->fk_competance);
-                        
+                        $skillRow = isset($skillById[(int) $val->fk_competance]) ? $skillById[(int) $val->fk_competance] : null;
+                        $Skill->icon = $skillRow ? $skillRow->icon : '';
+                        $Skill->name = $skillRow ? $skillRow->name : '';
+
                         $html.='<tr>';
                             $html.='<td style="width:7%;"></td><td style="width:58%;"align="left">';
 

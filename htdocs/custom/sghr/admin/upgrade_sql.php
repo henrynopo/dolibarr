@@ -21,16 +21,30 @@ if (!$res && file_exists(__DIR__.'/../../../main.inc.php'))    { $res = @include
 if (!$res && file_exists(__DIR__.'/../../../../main.inc.php')) { $res = @include __DIR__.'/../../../../main.inc.php'; }
 if (!$res) die('Cannot load main.inc.php');
 
+// Entry gate (first statement after the loader): administrators only (internal users), module enabled
+if (!isModEnabled('sghr') || empty($user->id) || $user->socid > 0 || empty($user->admin)) {
+	accessforbidden();
+}
+
 require_once DOL_DOCUMENT_ROOT.'/core/lib/admin.lib.php';
 $libPath = dol_buildpath('/sghr/lib/sghr.lib.php', 0);
 if (file_exists($libPath)) require_once $libPath;
 
-if (!$user->admin) accessforbidden();
+// Entry gate: top of this file.
+
+// Script URL of this page for forms: escaped on output (PHP_SELF may carry path info)
+$phpSelf = dol_escape_htmltag($_SERVER["PHP_SELF"]);
 
 $langs->loadLangs(array('sghr@sghr', 'admin'));
 
 $action = GETPOST('action', 'aZ09');
 $confirm = GETPOST('confirm', 'aZ09');
+
+// Every write action is a POST carrying a valid CSRF token (a plain GET link must never trigger it)
+if (in_array($action, array('run_one', 'run_all', 'reset_history'), true) && ($_SERVER['REQUEST_METHOD'] !== 'POST' || GETPOST('token', 'none') !== newToken())) {
+	setEventMessages($langs->trans('InvalidToken'), null, 'errors');
+	$action = '';
+}
 
 /* ──────────────────────────────────────────────────────────────────────────
  * Locate sql/ directory
@@ -142,7 +156,7 @@ function sgpayroll_sql_execute($path)
 			$log[] = array('success', $langs->trans('SqlRunFileIgnored', basename($path)));
 		} else {
 			$err++;
-			$log[] = array('error', $langs->trans('SqlRunFileFailed', basename($path), $lasterror ?: $langs->trans('SqlRunFileUnknownError')));
+			$log[] = array('error', $langs->trans('SqlRunFileFailed', dol_escape_htmltag(basename($path)), dol_escape_htmltag($lasterror !== '' ? $lasterror : $langs->trans('SqlRunFileUnknownError'))));
 		}
 	}
 	return array('ok' => $ok, 'err' => $err, 'log' => $log, 'res' => $res);
@@ -232,7 +246,7 @@ $linkback = '<a href="'.DOL_URL_ROOT.'/admin/modules.php">'.$langs->trans('BackT
 print load_fiche_titre($langs->trans('SGPayrollSetup').' — '.$langs->trans('SqlUpgradeRunner'), $linkback, 'sghr@sghr');
 
 $head = sghrAdminPrepareHead();
-dol_fiche_head($head, 'upgrade', $langs->trans('SqlUpgradeRunner'), -1, 'sghr@sghr');
+print dol_get_fiche_head($head, 'upgrade', $langs->trans('SqlUpgradeRunner'), -1, 'sghr@sghr');
 
 /* ── Header / instructions ── */
 print '<div class="info" style="margin-bottom:1em">';
@@ -252,7 +266,7 @@ foreach ($upgradeFiles as $u) {
 }
 print '<div class="tabsAction">';
 if ($pendingCount > 0) {
-	print '<form method="POST" action="'.$_SERVER['PHP_SELF'].'" style="display:inline">';
+	print '<form method="POST" action="'.$phpSelf.'" style="display:inline">';
 	print '<input type="hidden" name="action" value="run_all">';
 	print '<input type="hidden" name="confirm" value="yes">';
 	print '<input type="hidden" name="token" value="'.newToken().'">';
@@ -262,7 +276,7 @@ if ($pendingCount > 0) {
 	print '<span class="opacitymedium"><em>'.$langs->trans('SqlAllApplied').'</em></span>';
 }
 if (!empty($applied)) {
-	print '<form method="POST" action="'.$_SERVER['PHP_SELF'].'" style="display:inline;margin-left:8px">';
+	print '<form method="POST" action="'.$phpSelf.'" style="display:inline;margin-left:8px">';
 	print '<input type="hidden" name="action" value="reset_history">';
 	print '<input type="hidden" name="confirm" value="yes">';
 	print '<input type="hidden" name="token" value="'.newToken().'">';
@@ -305,7 +319,7 @@ if (empty($upgradeFiles)) {
 			print '<td class="center"><span style="color:orange;font-weight:bold">'.$langs->trans('SqlStatusPending').'</span></td>';
 			print '<td class="center">';
 			print '<a href="upgrade_sql.php?action=view&file='.urlencode($u['name']).'&token='.newToken().'" class="butAction">'.$langs->trans('SqlViewFile').'</a> ';
-			print '<form method="POST" action="'.$_SERVER['PHP_SELF'].'" style="display:inline">';
+			print '<form method="POST" action="'.$phpSelf.'" style="display:inline">';
 			print '<input type="hidden" name="action" value="run_one">';
 			print '<input type="hidden" name="confirm" value="yes">';
 			print '<input type="hidden" name="file" value="'.dol_escape_htmltag($u['name']).'">';
@@ -367,6 +381,6 @@ if ($action === 'view') {
 	}
 }
 
-dol_fiche_end();
+print dol_get_fiche_end();
 llxFooter();
 $db->close();

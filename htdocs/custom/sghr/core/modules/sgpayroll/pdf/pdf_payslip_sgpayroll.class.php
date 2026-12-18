@@ -106,7 +106,8 @@ class pdf_payslip_sgpayroll
         $jobTitle = htmlspecialchars($empUser->job ?: 'Employee', ENT_QUOTES);
         
         $currency = $line->contract_currency ?: 'SGD';
-        $pfx = ($currency === 'SGD') ? 'S$' : $currency.' ';
+        // Contract currency is profile data: escape it like every other value injected into the HTML
+        $pfx = htmlspecialchars(($currency === 'SGD') ? 'S$' : $currency.' ', ENT_QUOTES);
         
         $formatAmt = function($amt) {
             return number_format((float)abs($amt), 2);
@@ -120,6 +121,7 @@ class pdf_payslip_sgpayroll
         $sqlYtd .= " WHERE pl.fk_user = ".(int)$line->fk_user;
         $sqlYtd .= " AND p.pay_year = ".(int)$line->pay_year;
         $sqlYtd .= " AND p.pay_month <= ".(int)$line->pay_month;
+        $sqlYtd .= " AND pl.entity = ".(int)$conf->entity." AND p.entity = ".(int)$conf->entity;
         $sqlYtd .= " AND (pl.status != 'draft' OR pl.rowid = ".(int)$line->id.")";
         $resYtd = $this->db->query($sqlYtd);
         if ($resYtd && $objYtd = $this->db->fetch_object($resYtd)) {
@@ -198,6 +200,7 @@ class pdf_payslip_sgpayroll
         $sqlLeave .= " FROM ".MAIN_DB_PREFIX."holiday h";
         $sqlLeave .= " INNER JOIN ".MAIN_DB_PREFIX."c_holiday_types t ON t.rowid = h.fk_type";
         $sqlLeave .= " WHERE h.fk_user = ".(int)$line->fk_user;
+        $sqlLeave .= " AND h.entity = ".(int)$conf->entity; // llx_holiday has an entity column
         $sqlLeave .= " AND h.statut = 3"; // Approved
         $sqlLeave .= " AND (";
         $sqlLeave .= "      (h.date_debut >= '".$this->db->idate(strtotime($startDate))."' AND h.date_debut <= '".$this->db->idate(strtotime($endDate))."')";
@@ -265,7 +268,7 @@ class pdf_payslip_sgpayroll
         
         $payIdStr = str_pad($line->id, 4, '0', STR_PAD_LEFT);
         $monthStr = date('M Y', $dtFirst);
-        $statusStr = ucfirst($line->status ?: 'paid');
+        $statusStr = htmlspecialchars(ucfirst($line->status ?: 'paid'), ENT_QUOTES);
         $pm = isset($emp->payment_mode) ? (string) $emp->payment_mode : '';
         $payModeLabels = array('bank' => 'Bank Transfer', 'cash' => 'Cash', 'cheque' => 'Cheque');
         $payModeStr = isset($payModeLabels[$pm]) ? $payModeLabels[$pm] : (!empty($pm) ? ucfirst($pm) : 'Bank Transfer');
@@ -407,10 +410,11 @@ class pdf_payslip_sgpayroll
 
 		// ── Output ────────────────────────────────────────────────────────────
 		$payMonthStr = str_pad((string)$line->pay_month, 2, '0', STR_PAD_LEFT);
-		// Trim name to avoid trailing underscores
-		$empNameClean = preg_replace('/\s+/', '_', trim((string)$empName));
-		$filename = 'payslip_'.$empNameClean.'_'.$line->pay_year.$payMonthStr.'.pdf';
-		
+		// Built from the raw name (the display value is HTML-escaped and would leak "&amp;" into the
+		// file name) through the module helper: control characters, path separators and quotes are
+		// neutralised and the name is capped so the file name always fits the file system.
+		$filename = 'payslip_'.sghr_name_for_file(sgpayroll_format_employee_name($empUser->firstname, $empUser->lastname)).'_'.(int) $line->pay_year.$payMonthStr.'.pdf';
+
 		require_once DOL_DOCUMENT_ROOT.'/core/lib/functions.lib.php';
 		$filename = dol_sanitizeFileName($filename);
 
@@ -418,9 +422,14 @@ class pdf_payslip_sgpayroll
 			$pdf->Output($outputPath, 'F');
 			return $filename;
 		}
-		
+
+		// 'inline' streams the PDF, anything else ('download', the default) forces a download
+		$dest = ($mode === 'inline') ? 'I' : 'D';
 		while (ob_get_level()) { ob_end_clean(); }
-		$pdf->Output($filename, 'I');
+		if (!headers_sent()) {
+			header('X-Content-Type-Options: nosniff');
+		}
+		$pdf->Output($filename, $dest);
 		exit;
 	}
 }

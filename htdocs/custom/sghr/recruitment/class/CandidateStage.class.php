@@ -2,6 +2,7 @@
 require_once DOL_DOCUMENT_ROOT . '/core/class/commonobject.class.php'; 
 require_once DOL_DOCUMENT_ROOT.'/product/class/product.class.php';
 require_once DOL_DOCUMENT_ROOT .'/product/stock/class/mouvementstock.class.php';
+dol_include_once('/sghr/recruitment/lib/recrutement.lib.php');
  
 class CandidateStage extends Commonobject{ 
 
@@ -18,19 +19,23 @@ class CandidateStage extends Commonobject{
 		return 1;
     }
 
-	public function create($echo_sql=0,$insert)
+	public function create($echo_sql = 0, $insert = null)
 	{
+		$sql_column = '';
+		$sql_value = '';
 
 		$sql  = "INSERT INTO " . MAIN_DB_PREFIX .get_class($this)." ( ";
 
+		if (!is_array($insert)) $insert = array();
 		foreach ($insert as $column => $value) {
-			$alias = (is_numeric($value)) ? "" : "'";
-			if($val != ""){
+			if (!preg_match('/^[A-Za-z0-9_]+$/', $column)) continue;
+			if($value !== '' && $value !== null){
 				$sql_column .= " , `".$column."`";
-				$sql_value .= " , ".$alias.$value.$alias;
+				$sql_value .= " , ".recrutement_sql_value($value);
 			}
 		}
 
+		if ($sql_column === '') return 0;
 		$sql .= substr($sql_column, 2)." ) VALUES ( ".substr($sql_value, 2)." )";
     	// print_r($sql);die();
 		$resql = $this->db->query($sql);
@@ -38,32 +43,35 @@ class CandidateStage extends Commonobject{
 		if (!$resql) {
 			$this->db->rollback();
 			$this->errors[] = 'Error '.get_class($this).' '. $this->db->lasterror();
-			print_r($this->errors);die();
+			dol_syslog(__METHOD__.' '.join(',', $this->errors), LOG_ERR);
 
 			return 0;
 		} 
 		// return $this->db->db->insert_id;
-		return $this->db->last_insert_id(MAIN_DB_PREFIX.'etapescandidature');
+		return $this->db->last_insert_id(MAIN_DB_PREFIX.get_class($this));
 	}
 
-	public function update($id, array $data,$echo_sql=0)
+	public function update($id, array $data, $echo_sql = 0)
 	{
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
+		$id = (int) $id;
 		if (!$id || $id <= 0)
 			return false;
 
         $sql = 'UPDATE ' . MAIN_DB_PREFIX .get_class($this). ' SET ';
+        $set = '';
 
         if (count($data) && is_array($data))
             foreach ($data as $key => $val) {
-                $val = is_numeric($val) ? $val : '"'. $val .'"';
-                $val = ($val == '') ? 'NULL' : $val ;
-                $sql .= '`'. $key. '` = '. $val .',';
+                if (!preg_match('/^[A-Za-z0-9_]+$/', $key)) continue;
+                $set .= '`'. $key. '` = '. recrutement_sql_value($val) .',';
             }
 
-        $sql  = substr($sql, 0, -1);
+        if ($set === '') return false;
+        $sql .= substr($set, 0, -1);
         $sql .= ' WHERE rowid = ' . $id;
+        $sql .= recrutement_entity_predicate('CandidateStage');    // same entity predicate as fetch()
         // die($sql);
 
         $resql = $this->db->query($sql);
@@ -71,7 +79,7 @@ class CandidateStage extends Commonobject{
 		if (!$resql) {
 			$this->db->rollback();
 			$this->errors[] = 'Error '.get_class($this).' : '. $this->db->lasterror();
-			print_r($this->errors);die();
+			dol_syslog(__METHOD__.' '.join(',', $this->errors), LOG_ERR);
 			
 			return -1;
 		} 
@@ -82,19 +90,20 @@ class CandidateStage extends Commonobject{
 	{
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
-		$sql 	= 'DELETE FROM ' . MAIN_DB_PREFIX .get_class($this).' WHERE rowid = ' . $this->rowid;
+		$sql 	= 'DELETE FROM ' . MAIN_DB_PREFIX .get_class($this).' WHERE rowid = ' . (int) $this->rowid;
+		$sql .= recrutement_entity_predicate('CandidateStage');    // same entity predicate as fetch()
 		$resql 	= $this->db->query($sql);
-		
+
 		if (!$resql) {
 			$this->db->rollback();
 			$this->errors[] = 'Error '.get_class($this).' : '.$this->db->lasterror();
 			return -1;
-		} 
+		}
 
 		return 1;
 	}
 
-    
+
 	public function fetchAll($sortorder = '', $sortfield = '', $limit = 0, $offset = 0, $filter = '', $filtermode = 'AND')
 	{
 		dol_syslog(__METHOD__, LOG_DEBUG);
@@ -102,8 +111,12 @@ class CandidateStage extends Commonobject{
 		$sql = "SELECT * FROM ";
 		$sql .= MAIN_DB_PREFIX .get_class($this);
 
+		// Entity predicate of this table (empty when the table carries no entity column)
+		$entityPredicate = recrutement_entity_predicate('CandidateStage');
 		if (!empty($filter)) {
-			$sql .= " WHERE 1>0 ".$filter;
+			$sql .= " WHERE 1>0 ".$entityPredicate.$filter;
+		} elseif ($entityPredicate !== '') {
+			$sql .= " WHERE 1=1 ".$entityPredicate;
 		}
 		
 		if (!empty($sortfield)) {
@@ -112,9 +125,9 @@ class CandidateStage extends Commonobject{
 
 		if (!empty($limit)) {
 			if($offset==1)
-				$sql .= " limit ".$limit;
+				$sql .= " limit ".(int) $limit;
 			else
-				$sql .= " limit ".$offset.",".$limit;				
+				$sql .= " limit ".(int) $offset.",".(int) $limit;				
 		}
 
 		$this->rows = array();
@@ -149,11 +162,13 @@ class CandidateStage extends Commonobject{
 	{
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
-		$sql = 'SELECT * FROM ' . MAIN_DB_PREFIX .get_class($this). ' WHERE rowid = ' . $id;
+		$id = (int) $id;
+		$sql = 'SELECT * FROM ' . MAIN_DB_PREFIX .get_class($this). ' WHERE rowid = ' . (int) $id;
+		$sql .= recrutement_entity_predicate('CandidateStage');
 		$resql = $this->db->query($sql);
 		if ($resql) {
 			$numrows = $this->db->num_rows($resql);
-			
+
 			if ($numrows) {
 				$obj 		   = $this->db->fetch_object($resql);
                 $this->id      = $obj->rowid;
@@ -185,10 +200,15 @@ class CandidateStage extends Commonobject{
 	    $nodatarole = '';
 	    $id = (!empty($id)) ? $id : $name;
 
-	    $moreforfilter.='<select width="100%" '.$attr.' class="flat" id="select_'.$id.'" name="'.$name.'">';
+	    $attr = preg_replace('/[<>]/', '', $attr);
+	    $val = preg_replace('/[^a-zA-Z0-9_]/', '', $val);
+	    $opt = preg_replace('/[^a-zA-Z0-9_, ]/', '', $opt);
+	    $name = preg_replace('/[^a-zA-Z0-9_]/', '', $name);
+	    $moreforfilter.='<select width="100%" '.$attr.' class="flat" id="select_'.dol_escape_htmltag($id).'" name="'.dol_escape_htmltag($name).'">';
 	    if ($showempty) $moreforfilter.='<option value="0">&nbsp;</option>';
 
     	$sql = "SELECT ".$val.",".$opt." FROM ".MAIN_DB_PREFIX.get_class($this);
+		$sql .= " WHERE 1=1".recrutement_entity_predicate('CandidateStage');
 		//echo $sql."<br>";
     	$resql = $this->db->query($sql);
 
@@ -196,15 +216,15 @@ class CandidateStage extends Commonobject{
 			$num = $this->db->num_rows($resql);
 
 			while ($obj = $this->db->fetch_object($resql)) {
-				$moreforfilter.='<option value="'.$obj->$val.'"';
+				$moreforfilter.='<option value="'.(int) $obj->$val.'"';
 	            if ($obj->$val == $selected) $moreforfilter.=' selected';
-	            $moreforfilter.='>'.$obj->$opt.'</option>';
+	            $moreforfilter.='>'.dol_escape_htmltag($obj->$opt).'</option>';
 			}
 			$this->db->free($resql);
 		}
 
 	    $moreforfilter.='</select>';
-	    $moreforfilter.='<style>#s2id_select_'.$name.'{ width: 100% !important;}</style>';
+	    $moreforfilter.='<style>#s2id_select_'.dol_escape_htmltag($name).'{ width: 100% !important;}</style>';
 	    return $moreforfilter;
 	}
 
@@ -230,9 +250,9 @@ class CandidateStage extends Commonobject{
         $linkend = "";
         $result = "";
         if(!empty($this->ref)){
-        	$ref=$this->ref;
+        	$ref=dol_escape_htmltag($this->ref);
         }else
-        	$ref=$this->rowid;
+        	$ref=(int) $this->rowid;
         if ($ref) {
             $linkstart = '<a href="'.$url.'"';
             $linkstart.=$linkclose.'>';
@@ -252,6 +272,7 @@ class CandidateStage extends Commonobject{
     public function getcountrows(){
         $tot = 0;
         $sql = "SELECT COUNT(rowid) as tot FROM ".MAIN_DB_PREFIX.get_class($this);
+        $sql .= " WHERE 1=1".recrutement_entity_predicate('CandidateStage');
         $resql = $this->db->query($sql);
 
         if($resql){
@@ -277,7 +298,10 @@ class CandidateStage extends Commonobject{
 
     public function getYears($debut="debut")
     {
+        $debut = preg_replace('/[^a-z0-9_]/', '', $debut);
+        if (!preg_match('/^[a-z0-9_]+$/', $debut)) $debut = 'debut';
         $sql = 'SELECT YEAR('.$debut.') as years FROM ' . MAIN_DB_PREFIX.get_class($this);
+        $sql .= " WHERE 1=1".recrutement_entity_predicate('CandidateStage');
         $resql = $this->db->query($sql);
         $years = array();
         if ($resql) {
@@ -293,7 +317,9 @@ class CandidateStage extends Commonobject{
 
     public function getmonth($year)
     {
+        $year = (int) $year;
         $sql = 'SELECT MONTH(debut) as years FROM ' . MAIN_DB_PREFIX.get_class($this).' WHERE YEAR(debut) = '.$year;
+        $sql .= recrutement_entity_predicate('CandidateStage');
         $resql  = $this->db->query($sql);
         $years = array();
         if ($resql) {
@@ -315,24 +341,27 @@ class CandidateStage extends Commonobject{
 	    $id = (!empty($id)) ? $id : $name;
 	    
 	    $objet = "label";
-	    $moreforfilter.='<select class="flat" id="'.$id.'" name="'.$name.'" '.$nodatarole.'>';
+	    $id = preg_replace('/[^a-zA-Z0-9_]/', '', $id);
+	    $name = preg_replace('/[^a-zA-Z0-9_]/', '', $name);
+	    $val = ($val === 'rowid') ? 'rowid' : preg_replace('/[^a-zA-Z0-9_]/', '', $val);
+	    $moreforfilter.='<select class="flat" id="'.dol_escape_htmltag($id).'" name="'.dol_escape_htmltag($name).'" '.$nodatarole.'>';
 	    if ($showempty) $moreforfilter.='<option value="0">&nbsp;</option>';
 
-    	$sql= "SELECT * FROM ".MAIN_DB_PREFIX."user";
+    	$sql= "SELECT * FROM ".MAIN_DB_PREFIX."user WHERE entity IN (".getEntity('user').")";
     	$resql = $this->db->query($sql);
 		if ($resql) {
 			$num = $this->db->num_rows($resql);
 			
 			while ($obj = $this->db->fetch_object($resql)) {
-				$moreforfilter.='<option value="'.$obj->$val.'" data-ref="'.$obj->$opt.'"';
+				$moreforfilter.='<option value="'.(int) $obj->$val.'"';
 	            if ($obj->$val == $selected) $moreforfilter.=' selected';
-	            $moreforfilter.='>'.$obj->lastname.' '.$obj->firstname.'</option>';
+	            $moreforfilter.='>'.dol_escape_htmltag($obj->lastname.' '.$obj->firstname).'</option>';
 			}
 			$this->db->free($resql);
 		}
 
 	    $moreforfilter.='</select>';
-	    $moreforfilter.='<style>#s2id_select_'.$name.'{ width: 100% !important;}</style>';
+	    $moreforfilter.='<style>#s2id_select_'.dol_escape_htmltag($name).'{ width: 100% !important;}</style>';
 	    return $moreforfilter;
 	}
 
@@ -346,15 +375,16 @@ class CandidateStage extends Commonobject{
 	    $select.='<option value="0">&nbsp;</option>';
 		global $conf;
     	$sql = "SELECT rowid ,ref,entity,label FROM ".MAIN_DB_PREFIX."product WHERE fk_product_type = 0";
+	$sql .= ' AND entity IN ('.getEntity('product').')';
 		//echo $sql."<br>";
     	$resql = $this->db->query($sql);
     	$select.='<option value="0"></option>'; 
 		if ($resql) {
 			$num = $this->db->num_rows($resql);
 			while ($obj = $this->db->fetch_object($resql)) {
-				$select.='<option value="'.$obj->rowid.'"';
+				$select.='<option value="'.(int) $obj->rowid.'"';
 	            if ($obj->rowid == $selected) $select.='selected';
-	            $select.='>'.$obj->label.'</option>';
+	            $select.='>'.dol_escape_htmltag($obj->label).'</option>';
 			}
 			$this->db->free($resql);
 		}
@@ -394,22 +424,23 @@ class CandidateStage extends Commonobject{
 
 		$JobPosition = $this->fetchAll();
 		$nb=count($this->rows);
-		$select = '<select class="flat" id="select_'.$id.'" name="'.$name.'" >';
+		$select = '<select class="flat" id="select_'.dol_escape_htmltag($id).'" name="'.dol_escape_htmltag($name).'" >';
 	    	$select.='<option value="0">&nbsp;</option>';
 			for ($i=0; $i < $nb; $i++) { 
 				$item=$this->rows[$i];
-				$select.='<option value="'.$item->rowid.'"';
+				$select.='<option value="'.(int) $item->rowid.'"';
 	            if ($item->rowid == $selected) $select.='selected';
-	            $select.='>'.$item->ref.'</option>';
+	            $select.='>'.dol_escape_htmltag($item->ref).'</option>';
 			}
     	
 		$select.='</select>';
-		$select.='<script>$(function(){$("#select_'.$id.'").select2()})</script>';
+		$select.='<script>$(function(){$("#select_'.dol_escape_htmltag($id).'").select2()})</script>';
 	    return $select;
 	}
-	public function select_disponibl($value='',$name)
+	public function select_disponibl($value='',$name='')
 	{
-		$select .= '<select name="'.$name.'" id="'.$name.'" >';
+		$name = preg_replace('/[^a-zA-Z0-9_]/', '', $name);
+		$select = '<select name="'.dol_escape_htmltag($name).'" id="'.dol_escape_htmltag($name).'" >';
 			$select.='<option value=""></option>';
 			$select.='<option value="En attent">En attent</option>';
 			$select.='<option value="Partiellement disponible">Partiellement disponible</option>';

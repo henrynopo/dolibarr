@@ -1,15 +1,20 @@
-<?php 
+<?php
 
-if (!defined('NOTOKENRENEWAL'))  define('NOTOKENRENEWAL', 1);
-if (!defined('NOCSRFCHECK'))     define('NOCSRFCHECK', 1);
+// CSRF: every state-changing action below is checked with verifyToken() (NOCSRFCHECK removed)
 
 $res=0;
 if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main.inc.php"); // sghr subdir depth
 if (! $res && file_exists("../../../../main.inc.php")) $res=@include("../../../../main.inc.php"); // sghr sub-subdir depth
 if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../../../../main.inc.php"); // sghr deeper
 if (! $res && file_exists("../main.inc.php")) $res=@include("../main.inc.php");       // For root directory
-if (! $res && file_exists("../../main.inc.php")) $res=@include("../../main.inc.php"); // For "custom" 
+if (! $res && file_exists("../../main.inc.php")) $res=@include("../../main.inc.php"); // For "custom"
+if (! $res) { die('Include of main fails'); }
 
+// Entry gate: module enabled, internal user and recruitment read right, before any data is read
+if (!isModEnabled('sghr') || empty($user->id) || $user->socid > 0) accessforbidden();
+if (!$user->admin && !$user->hasRight('sghr', 'rec', 'read')) accessforbidden();
+
+dol_include_once('/sghr/lib/sghr.lib.php');        // verifyToken(), sghr_user_has_right()
 dol_include_once('/sghr/recruitment/class/Candidate.class.php');
 dol_include_once('/sghr/recruitment/class/Department.class.php');
 dol_include_once('/sghr/recruitment/lib/recrutement.lib.php');
@@ -24,6 +29,7 @@ require_once DOL_DOCUMENT_ROOT.'/product/class/product.class.php';
 require_once DOL_DOCUMENT_ROOT.'/societe/class/societe.class.php';
 
 $langs->load('recruitment@sghr');
+$langs->load('sghr@sghr');    // InvalidToken
 
 $modname = $langs->trans("poste");
 // Initial Objects
@@ -38,11 +44,11 @@ $Candidate = new Candidate($db);
 $societe        = new Societe($db);
 // $produitrebut = new produitrebut($db);
 // Get parameters
-$request_method = $_SERVER['REQUEST_METHOD'];
-$action         = GETPOST('action', 'alpha');
-$etat         = GETPOST('etat', 'alpha');
-$page           = GETPOST('page');
-$id             = (int) ( (!empty($_GET['id'])) ? $_GET['id'] : GETPOST('id') ) ;
+$request_method = isset($_SERVER['REQUEST_METHOD']) ? $_SERVER['REQUEST_METHOD'] : '';
+$action         = GETPOST('action', 'aZ09');
+$etat           = GETPOST('etat', 'aZ09');
+$page           = GETPOST('page', 'int');
+$id             = GETPOST('id', 'int');
 
 
 
@@ -61,46 +67,46 @@ if(!empty($id)){
 global $conf;
     // print_r($user->rights);die;
 $error  = false;
-if (!$user->rights->sghr->rec->read) {
-    accessforbidden();
-}
 
-if(in_array($action, ["add","edit"])) {
-    if (!$user->rights->sghr->rec->write) {
-      accessforbidden();
-    }
-}
-if($action == "delete") {
-    if (!$user->rights->sghr->rec->delete) {
-      accessforbidden();
-    }
-
+// Security hardening: every state-changing action needs its own right, the POST method and a valid CSRF token.
+$isWrite  = in_array($action, array('add', 'edit', 'create', 'update'), true) || in_array($etat, array('finaliser', 'arreter', 'lancer'), true);
+$isDelete = in_array($action, array('delete', 'confirm_delete'), true);
+if ($isDelete && !$user->admin && !$user->hasRight('sghr', 'rec', 'delete')) accessforbidden();
+if ($isWrite && !$user->admin && !$user->hasRight('sghr', 'rec', 'write')) accessforbidden();
+// add/edit/delete only display a form or ask a confirmation: the data is changed by their POST counterpart.
+$isWrite = $isWrite && !in_array($action, array('add', 'edit', 'delete'), true);
+$isDelete = $isDelete && $action !== 'delete';
+if (($isWrite || $isDelete) && ($request_method !== 'POST' || !verifyToken(GETPOST('token', 'aZ09')))) {
+	setEventMessages($langs->trans('InvalidToken'), null, 'errors');
+	$action = '';
+	$etat = '';
 }
 
 if($etat == 'finaliser'){
-    // $poste->fetch($id);
-    $Candidate->fetchAll('','',0,0,' AND poste = '.$id.' AND etape = 5');
-    $nb=count($Candidate->rows);
+    // The job position was already loaded (current entity only) at the top of this page
+    $poste_id = (int) $id;
+    if ($poste_id > 0) {
+        $Candidate->fetchAll('','',0,0,' AND poste = '.$poste_id.' AND etape = 5');
+        $nb=count($Candidate->rows);
 
-    if($nb>0){
-        $poste->update($id,['status'=>'Recrutementfinalise']);
-        setEventMessages('Le recrutement est finalisé pour ce poste', null);
-    }
-    else{
-        setEventMessages('Aucun candidat signé une contrat pour ce poste', null, 'warnings');
+        if($nb>0){
+            $poste->update($poste_id,['status'=>'Recrutementfinalise']);
+            setEventMessages('Le recrutement est finalisé pour ce poste', null);
+        }
+        else{
+            setEventMessages('Aucun candidat signé une contrat pour ce poste', null, 'warnings');
+        }
     }
 
-    header('Location: ./card.php?id='.$id);
+    header('Location: ./card.php?id='.$poste_id);
     exit();
-   
+
 }
 
 if($etat == 'arreter'){
-    $poste_id=GETPOST('id');
-    $poste->fetch($poste_id);
-    $error=$poste->update($poste_id,['status'=>'Recrutementarrete']);
-    // die();
-    if($error == 1){
+    $poste_id = (int) GETPOST('id', 'int');
+    // fetch() is limited to the current entity: a job position of another entity is never changed
+    if($poste->fetch($poste_id) > 0 && $poste->update($poste_id,['status'=>'Recrutementarrete']) > 0){
         setEventMessages('Le recrutement est arrêté pour ce poste', null);
         $data='ok';
     }
@@ -109,16 +115,14 @@ if($etat == 'arreter'){
         $data='Erreur';
     }
 
-    header('Location: ./card.php?id='.$id);
+    header('Location: ./card.php?id='.$poste_id);
     exit();
-   
+
 }
 
 if($etat == 'lancer'){
-    $poste_id=GETPOST('id');
-    $poste->fetch($poste_id);
-    $error=$poste->update($poste_id,['status'=>'Recrutementencours']);
-    if($error == 1){
+    $poste_id = (int) GETPOST('id', 'int');
+    if($poste->fetch($poste_id) > 0 && $poste->update($poste_id,['status'=>'Recrutementencours']) > 0){
         setEventMessages('Le recrutement est relancé pour ce poste', null, 'mesgs');
         $data='ok';
     }
@@ -127,9 +131,9 @@ if($etat == 'lancer'){
         $data='Erreur';
     }
 
-    header('Location: ./card.php?id='.$id);
+    header('Location: ./card.php?id='.$poste_id);
     exit();
-   
+
 }
 
 if (!empty($id) && $action == "pdf") {
@@ -137,10 +141,15 @@ if (!empty($id) && $action == "pdf") {
 
     require_once DOL_DOCUMENT_ROOT.'/core/lib/pdf.lib.php';
     require_once dol_buildpath('/sghr/recruitment/pdf/pdf.lib.php');
-    
+
     $object = new JobPosition($db);
-    $object->fetch($id);
-    
+    // fetch() is limited to the current entity: nothing is generated for a job position of another entity
+    if ($object->fetch((int) $id) <= 0) {
+        $langs->load("errors");
+        print $langs->trans('ErrorRecordNotFound');
+        exit;
+    }
+
     $pdf->SetFont('times', '', 9, '', true);
     $pdf->AddPage('P');
     $array_format = pdf_getFormat();
@@ -149,9 +158,10 @@ if (!empty($id) && $action == "pdf") {
     $marge_basse =isset($conf->global->MAIN_PDF_MARGIN_BOTTOM)?$conf->global->MAIN_PDF_MARGIN_BOTTOM:10;
     $margin = $marge_haute+$marge_basse+45;
 
-    $page_largeur = $formatarray['width'];
-    $page_hauteur = $formatarray['height'];
+    $page_largeur = $array_format['width'];
+    $page_hauteur = $array_format['height'];
     $format = array($page_largeur,$page_hauteur);
+    $top_shift = 0;    // vertical shift of the sender frame below the page head (nothing to shift here)
 
     $marge_gauche=isset($conf->global->MAIN_PDF_MARGIN_LEFT)?$conf->global->MAIN_PDF_MARGIN_LEFT:10;
     $marge_droite=isset($conf->global->MAIN_PDF_MARGIN_RIGHT)?$conf->global->MAIN_PDF_MARGIN_RIGHT:10;
@@ -248,12 +258,16 @@ if (!empty($id) && $action == "pdf") {
     $pdf->SetXY($posx,$posy);
     $pdf->writeHTML($html, true, false, true, false, '');
     ob_start();
-    $pdf->Output('poste-'.$id.'.pdf', 'I');
+    $pdf->Output('poste-'.(int) $id.'.pdf', 'I');
     // ob_end_clean();
     die();
 }
 
 // ------------------------------------------------------------------------- Actions "Create/Update/Delete"
+// A confirmation answered "no" (or left unanswered) only brings the user back to the card
+if (strpos($action, 'confirm_') === 0 && GETPOST('confirm', 'aZ09') !== 'yes') {
+	$action = '';
+}
 if ($action == 'create' && $request_method === 'POST') {
     require_once 'z-actions/create.php';
 }
@@ -263,29 +277,21 @@ if ($action == 'update' && $request_method === 'POST') {
 }
 
 // If delete of request
-if ($action == 'confirm_delete' && GETPOST('confirm') == 'yes' ) {
+if ($action == 'confirm_delete' && GETPOST('confirm', 'aZ09') == 'yes' ) {
     require_once 'z-actions/show.php';
 }
 
-if ($action == 'confirm_deconstruction' && GETPOST('confirm') == 'yes' ) {
-    require_once 'z-actions/edit.php';
-}
-
-if ($action == 'confirm_rebut' && GETPOST('confirm') == 'yes' ) {
-    require_once 'z-actions/edit.php';
-}
-
-$action_export=GETPOST('action_export');
-$id_cv=GETPOST('id_cv');
+$action_export  = GETPOST('action_export', 'aZ09');
+$id_cv          = GETPOST('id_cv', 'int');
 
 
 $morejs  = array();
 llxHeader(array(), $modname,'','','','',$morejs,0,0);
-print_fiche_titre($modname);
+print load_fiche_titre($modname);
 
 $head = menu_poste($id);
 if($action != 'add'){
-    dol_fiche_head(
+    print dol_get_fiche_head(
         $head,
         'general',
         '', 
@@ -323,34 +329,13 @@ $db->close();
         $('.select_product').select2();
         $('.select2').css('width','100%');
         // $('.quantite').css('width','30%');
-        $('#valider').click(function(){
-            $id=$('#valider').data('id');
-            $.ajax({
-                data:{'id_':$id,},
-                url:"<?php echo dol_buildpath('/sghr/recruitment/verifierdisponibilite.php?action=valider',2); ?>",
-                type:'POST',
-                dataType: 'json',
-                success:function(data){
-                    console.log(data);
-                    if(data['msg'] == ''){
-                        $('#valider').hide();
-                        $('.verification').html('<a id="produire" data-id="'+$id+'" > <?php echo $langs->trans('produire'); ?></a> ');
-                        location.reload();
-                    }else{
-                        location.reload();
-                    }
-                }
-                
-
-            });
-        });
-       
+                       
 
         $('#arret').click(function(){
             console.log('ddd');
             $id=$('#arret').data('id');
             $.ajax({
-                data:{'poste':$id,},
+                data:{token:'<?php echo currentToken(); ?>','poste':$id,},
                 url:"<?php echo dol_buildpath('/sghr/recruitment/candidates/info_contact.php?action_=arreter',2); ?>",
                 type:'POST',
                 success:function($data){
@@ -367,7 +352,7 @@ $db->close();
         $('#lancer').click(function(){
             $id=$('#lancer').data('id');
             $.ajax({
-                data:{'poste':$id,},
+                data:{token:'<?php echo currentToken(); ?>','poste':$id,},
                 url:"<?php echo dol_buildpath('/sghr/recruitment/candidates/info_contact.php?action_=lancer',2); ?>",
                 type:'POST',
                 success:function($data){

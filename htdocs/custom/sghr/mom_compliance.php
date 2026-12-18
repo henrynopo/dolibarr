@@ -30,10 +30,24 @@ dol_include_once('sghr/lib/sghr.lib.php');
 dol_include_once('sghr/class/payrollcalc.class.php');
 
 if (!isModEnabled('sghr')) accessforbidden();
-if (!$user->admin && !$user->hasRight('sghr', 'employee', 'read')) accessforbidden();
+// Company-wide compliance check over payroll data (OT hours, salary vs pass minimum, payslip gaps,
+// WHT): internal users holding the company-wide payroll view right only. The employee directory
+// read right alone opens no payroll data (3-level scope model), so it is deliberately NOT enough.
+if (empty($user->id) || $user->socid > 0) accessforbidden();
+if (sghr_get_payroll_scope($db, $user, 'view') !== 'all') accessforbidden();
+// Names link to the HR profile card only for users allowed to open another employee's card
+// (same test as employee_card.php: HR write/read right).
+$canOpenEmployeeCard = $user->admin || $user->hasRight('sghr', 'employee', 'write') || $user->hasRight('sghr', 'employee', 'read');
+$canReviewWht = $user->admin || $user->hasRight('sghr', 'ais', 'review');
 
 $langs->loadLangs(array('sghr@sghr', 'hrm'));
 $entity = (int)($conf->entity ?? 1);
+// Users are shared between entities: always keep the core entity filter on llx_user joins
+$sqlUserEntity = getEntity('user');
+// "Active employee" on llx_sgpayroll_employee, that has no employment_status column: the profile flag
+// status (1=active, 0=inactive) AND the core user account still enabled (the employee class shows
+// llx_user.statut as the employee status). Every query using it joins llx_user u with the entity filter.
+$sqlActiveEmployee = "e.status = 1 AND u.statut = 1";
 $now    = dol_now();
 $today  = dol_print_date($now, 'standard');
 
@@ -44,6 +58,9 @@ if (GETPOST('button_removefilter_x', 'alpha')) {
 	$chkYear  = (int)dol_print_date($now, '%Y');
 	$chkMonth = (int)dol_print_date($now, '%m');
 }
+// An out-of-range period would only yield an empty, misleading "fully compliant" report
+if ($chkMonth < 1 || $chkMonth > 12) $chkMonth = (int)dol_print_date($now, '%m');
+if ($chkYear < 1900 || $chkYear > 2100) $chkYear = (int)dol_print_date($now, '%Y');
 
 $issues   = array(); // All compliance issues found, keyed by category
 $totalIssues = 0;
@@ -54,9 +71,9 @@ $sqlOT .= " (COALESCE(pl.ot_hours_wd,0) + COALESCE(pl.ot_hours_rest,0) + COALESC
 $sqlOT .= " pl.overtime_hours AS legacy_ot, pl.basic_salary";
 $sqlOT .= " FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line pl";
 $sqlOT .= " INNER JOIN ".MAIN_DB_PREFIX."sgpayroll_payroll p ON p.rowid = pl.fk_payroll";
-$sqlOT .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = pl.fk_user";
+$sqlOT .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = pl.fk_user AND u.entity IN (".$sqlUserEntity.")";
 $sqlOT .= " WHERE p.pay_year=".$chkYear." AND p.pay_month=".$chkMonth;
-$sqlOT .= " AND pl.entity=".$entity;
+$sqlOT .= " AND p.entity=".$entity." AND pl.entity=".$entity;
 $resOT  = $db->query($sqlOT);
 $issues['ot'] = array();
 if ($resOT) {
@@ -82,13 +99,14 @@ if ($resOT) {
 			$totalIssues++;
 		}
 	}
+	$db->free($resOT);
 }
 
 // ── CHECK 2: Work Pass expiry ─────────────────────────────────────────────────
 $sqlPass  = "SELECT e.fk_user, u.lastname, u.firstname, e.pass_type, e.pass_expiry, e.basic_salary";
 $sqlPass .= " FROM ".MAIN_DB_PREFIX."sgpayroll_employee e";
-$sqlPass .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = e.fk_user";
-$sqlPass .= " WHERE e.entity=".$entity." AND e.employment_status='active'";
+$sqlPass .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = e.fk_user AND u.entity IN (".$sqlUserEntity.")";
+$sqlPass .= " WHERE e.entity=".$entity." AND ".$sqlActiveEmployee;
 $sqlPass .= " AND e.pass_expiry IS NOT NULL AND e.pass_expiry != ''";
 $sqlPass .= " AND e.pass_type IN ('EP','SP','WP','S Pass','Work Permit','Employment Pass')";
 $resPass  = $db->query($sqlPass);
@@ -122,6 +140,7 @@ if ($resPass) {
 			$totalIssues++;
 		}
 	}
+	$db->free($resPass);
 }
 
 // ── CHECK 3: Salary below pass-type minimum ────────────────────────────────────
@@ -132,8 +151,8 @@ $passMinimums = array(
 );
 $sqlSal  = "SELECT e.fk_user, u.lastname, u.firstname, e.pass_type, e.basic_salary";
 $sqlSal .= " FROM ".MAIN_DB_PREFIX."sgpayroll_employee e";
-$sqlSal .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = e.fk_user";
-$sqlSal .= " WHERE e.entity=".$entity." AND e.employment_status='active'";
+$sqlSal .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = e.fk_user AND u.entity IN (".$sqlUserEntity.")";
+$sqlSal .= " WHERE e.entity=".$entity." AND ".$sqlActiveEmployee;
 $sqlSal .= " AND e.pass_type IS NOT NULL AND e.basic_salary > 0";
 $resSal  = $db->query($sqlSal);
 $issues['salary_min'] = array();
@@ -149,17 +168,18 @@ if ($resSal) {
 			$totalIssues++;
 		}
 	}
+	$db->free($resSal);
 }
 
 // ── CHECK 4: Active employees without payslip for selected month ──────────────
 $sqlMissingPS  = "SELECT e.fk_user, u.lastname, u.firstname, e.employment_type";
 $sqlMissingPS .= " FROM ".MAIN_DB_PREFIX."sgpayroll_employee e";
-$sqlMissingPS .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = e.fk_user";
-$sqlMissingPS .= " WHERE e.entity=".$entity." AND e.employment_status='active'";
+$sqlMissingPS .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = e.fk_user AND u.entity IN (".$sqlUserEntity.")";
+$sqlMissingPS .= " WHERE e.entity=".$entity." AND ".$sqlActiveEmployee;
 $sqlMissingPS .= " AND e.fk_user NOT IN (";
 $sqlMissingPS .= "   SELECT pl.fk_user FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line pl";
 $sqlMissingPS .= "   INNER JOIN ".MAIN_DB_PREFIX."sgpayroll_payroll p ON p.rowid = pl.fk_payroll";
-$sqlMissingPS .= "   WHERE p.pay_year=".$chkYear." AND p.pay_month=".$chkMonth." AND pl.entity=".$entity;
+$sqlMissingPS .= "   WHERE p.pay_year=".$chkYear." AND p.pay_month=".$chkMonth." AND p.entity=".$entity." AND pl.entity=".$entity;
 $sqlMissingPS .= " )";
 $resMissing = $db->query($sqlMissingPS);
 $issues['missing_payslip'] = array();
@@ -172,6 +192,7 @@ if ($resMissing) {
 		);
 		$totalIssues++;
 	}
+	$db->free($resMissing);
 }
 
 // ── CHECK 5: Non-residents with WHT but no payslip filed ─────────────────────
@@ -179,10 +200,10 @@ $sqlWHT  = "SELECT e.fk_user, u.lastname, u.firstname, e.tax_residency,";
 $sqlWHT .= " pl.withholding_tax, pl.status AS ps_status";
 $sqlWHT .= " FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line pl";
 $sqlWHT .= " INNER JOIN ".MAIN_DB_PREFIX."sgpayroll_payroll p ON p.rowid = pl.fk_payroll";
-$sqlWHT .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = pl.fk_user";
+$sqlWHT .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = pl.fk_user AND u.entity IN (".$sqlUserEntity.")";
 $sqlWHT .= " LEFT JOIN ".MAIN_DB_PREFIX."sgpayroll_employee e ON e.fk_user = pl.fk_user AND e.entity = pl.entity";
 $sqlWHT .= " WHERE p.pay_year=".$chkYear." AND p.pay_month=".$chkMonth;
-$sqlWHT .= " AND pl.entity=".$entity." AND pl.withholding_tax > 0";
+$sqlWHT .= " AND p.entity=".$entity." AND pl.entity=".$entity." AND pl.withholding_tax > 0";
 $sqlWHT .= " AND pl.status = 'draft'";
 $resWHT = $db->query($sqlWHT);
 $issues['wht_unapproved'] = array();
@@ -195,6 +216,7 @@ if ($resWHT) {
 		);
 		$totalIssues++;
 	}
+	$db->free($resWHT);
 }
 
 // ── Summary for header ────────────────────────────────────────────────────────
@@ -275,15 +297,18 @@ foreach ($sections as $key => $sec) {
 		$sevColor = $severityColor[$issue['severity']] ?? '#666';
 		$sevIcon  = $severityIcon[$issue['severity']] ?? 'fas fa-circle';
 		print '<tr class="oddeven">';
-		print '<td><a href="employee_card.php?fk_user='.(int)$issue['fk_user'].'">'.dol_escape_htmltag($issue['name']).'</a></td>';
+		// The HR profile card is a separate, more restricted page: link to it only when allowed
+		print '<td>'.($canOpenEmployeeCard
+			? '<a href="employee_card.php?fk_user='.(int)$issue['fk_user'].'">'.dol_escape_htmltag($issue['name']).'</a>'
+			: dol_escape_htmltag($issue['name'])).'</td>';
 		print '<td>'.dol_escape_htmltag($issue['msg']).'</td>';
 		print '<td class="center"><span style="color:'.$sevColor.';font-weight:bold"><i class="'.$sevIcon.'"></i> '.strtoupper($issue['severity']).'</span></td>';
 		print '<td>'.dol_escape_htmltag($issue['value']).'</td>';
 		print '<td>';
-		if ($key === 'ot')             print '<a href="payslip_list.php?search_employee='.(int)$issue['fk_user'].'" class="badge badge-status3">'.$langs->trans('ViewPayslips').'</a>';
+		if ($key === 'ot')             print '<a href="payslip_list.php?fk_user='.(int)$issue['fk_user'].'" class="badge badge-status3">'.$langs->trans('ViewPayslips').'</a>';
 		if ($key === 'pass_expiry')    print '<a href="mom_oed.php" class="badge badge-status3">'.$langs->trans('ViewOED').'</a>';
 		if ($key === 'missing_payslip')print '<a href="payslip_list.php" class="badge badge-status3">'.$langs->trans('CreatePayslip').'</a>';
-		if ($key === 'wht_unapproved') print '<a href="iras_wht_review.php?search_year='.$chkYear.'&search_month='.$chkMonth.'" class="badge badge-status3">'.$langs->trans('ReviewWHT').'</a>';
+		if ($key === 'wht_unapproved' && $canReviewWht) print '<a href="iras_wht_review.php?search_year='.$chkYear.'&search_month='.$chkMonth.'" class="badge badge-status3">'.$langs->trans('ReviewWHT').'</a>';
 		print '</td>';
 		print '</tr>';
 	}

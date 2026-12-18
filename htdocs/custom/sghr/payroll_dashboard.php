@@ -24,15 +24,33 @@ if (!$res && file_exists("../../main.inc.php"))    { $res = @include '../../main
 if (!$res && file_exists("../../../main.inc.php")) { $res = @include '../../../main.inc.php'; }
 if (!$res) die('Cannot load Dolibarr main.inc.php');
 
+// Entry gate: the rights check is the first thing after main.inc.php, before any include or computation.
+if (!isModEnabled('sghr')) accessforbidden();
+// Company-wide payroll figures: internal users holding a company-wide payroll right (read or approve) only.
+if (empty($user->id) || $user->socid > 0) accessforbidden();
+if (!$user->admin && !$user->hasRight('sghr', 'payroll', 'read') && !$user->hasRight('sghr', 'payroll', 'approve')) accessforbidden();
+
 require_once DOL_DOCUMENT_ROOT.'/core/class/html.form.class.php';
 dol_include_once('sghr/lib/sghr.lib.php');
 
-if (!isModEnabled('sghr')) accessforbidden();
-if (!$user->admin && !$user->hasRight('sghr', 'payroll', 'read')) accessforbidden();
-
 $langs->loadLangs(array('sghr@sghr', 'hrm', 'compta'));
 $entity = (int)($conf->entity ?? 1);
+// Users are shared between entities: always keep the core entity filter on llx_user joins
+$sqlUserEntity = getEntity('user');
 $now    = dol_now();
+
+/**
+ * Embed a PHP value into the JavaScript of the page.
+ * JSON with < > & ' " escaped as \uXXXX: no value can close the script block or break a JS string.
+ * Single values inserted inside quotes use dol_escape_js() instead.
+ *
+ * @param  mixed  $value  Value to encode
+ * @return string         JavaScript expression
+ */
+function sghr_dashboard_json($value)
+{
+	return json_encode($value, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
+}
 
 $dashYear = GETPOSTINT('dash_year') ?: (int)dol_print_date($now, '%Y');
 if (GETPOST('button_removefilter_x', 'alpha')) $dashYear = (int)dol_print_date($now, '%Y');
@@ -78,10 +96,14 @@ $annualCPFTotal = $annualEmpCPF + $annualErCPF;
 $annualEmployerCost = $annualGross + $annualErCPF + $annualSDL + $annualFWL - $annualEmpCPF;
 
 // ── DATA: Citizenship mix ────────────────────────────────────────────────────
+// Active employees only. llx_sgpayroll_employee has no employment_status column: the real flag is
+// e.status (1=active, 0=inactive), combined with the core user account still enabled (the employee class
+// shows llx_user.statut as the employee status).
 $sqlMix  = "SELECT COALESCE(e.citizenship, 'Unknown') AS cit,";
 $sqlMix .= " COALESCE(e.pass_type, '') AS pass_type, COUNT(*) AS cnt";
 $sqlMix .= " FROM ".MAIN_DB_PREFIX."sgpayroll_employee e";
-$sqlMix .= " WHERE e.entity=".$entity." AND e.employment_status='active'";
+$sqlMix .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = e.fk_user AND u.entity IN (".$sqlUserEntity.")";
+$sqlMix .= " WHERE e.entity=".$entity." AND e.status = 1 AND u.statut = 1";
 $sqlMix .= " GROUP BY e.citizenship, e.pass_type ORDER BY cnt DESC";
 $resMix  = $db->query($sqlMix);
 $citizenCounts = array('SC' => 0, 'PR' => 0, 'EP' => 0, 'SP' => 0, 'WP' => 0, 'Other' => 0);
@@ -135,8 +157,8 @@ for ($y = (int)dol_print_date($now,'%Y'); $y >= 2023; $y--) {
 	print '<option value="'.$y.'"'.($y==$dashYear?' selected':'').'>'.$y.'</option>';
 }
 print '</select> ';
-print '<input type="submit" class="button" value="'.$langs->trans('Apply').'"> ';
-print '<input type="submit" name="button_removefilter_x" class="button" value="'.$langs->trans('CurrentYear').'">';
+print '<input type="submit" class="button" value="'.dol_escape_htmltag($langs->trans('Apply')).'"> ';
+print '<input type="submit" name="button_removefilter_x" class="button" value="'.dol_escape_htmltag($langs->trans('CurrentYear')).'">';
 print '</form>';
 
 // Draft warning
@@ -157,8 +179,8 @@ $kpis = array(
 );
 foreach ($kpis as $kpi) {
 	print '<div style="flex:1;min-width:150px;background:#fff;border-left:4px solid '.$kpi['color'].';border-radius:0 8px 8px 0;padding:15px;box-shadow:0 2px 6px rgba(0,0,0,0.08)">';
-	print '<div style="font-size:1.6em;font-weight:bold;color:'.$kpi['color'].'">'.$kpi['value'].'</div>';
-	print '<div style="color:#666;font-size:0.85em"><i class="'.$kpi['icon'].'"></i> '.$kpi['label'].'</div>';
+	print '<div style="font-size:1.6em;font-weight:bold;color:'.$kpi['color'].'">'.dol_escape_htmltag($kpi['value']).'</div>';
+	print '<div style="color:#666;font-size:0.85em"><i class="'.$kpi['icon'].'"></i> '.dol_escape_htmltag($kpi['label']).'</div>';
 	print '</div>';
 }
 print '</div>';
@@ -179,7 +201,7 @@ print '<table class="noborder centpercent" style="margin-top:10px;font-size:0.85
 $mixColors = array('SC' => '#2980b9','PR' => '#27ae60','EP' => '#e67e22','SP' => '#8e44ad','WP' => '#c0392b','Other' => '#95a5a6');
 foreach ($citizenCounts as $type => $cnt) {
 	if ($cnt <= 0) continue;
-	print '<tr><td><span style="display:inline-block;width:10px;height:10px;background:'.$mixColors[$type].';border-radius:2px;margin-right:5px"></span>'.$type.'</td><td class="right"><b>'.$cnt.'</b></td><td class="right">'.($totalActive > 0 ? round($cnt/$totalActive*100,1) : 0).'%</td></tr>';
+	print '<tr><td><span style="display:inline-block;width:10px;height:10px;background:'.$mixColors[$type].';border-radius:2px;margin-right:5px"></span>'.dol_escape_htmltag($type).'</td><td class="right"><b>'.(int)$cnt.'</b></td><td class="right">'.($totalActive > 0 ? round($cnt/$totalActive*100, 1) : 0).'%</td></tr>';
 }
 print '</table></div>';
 
@@ -209,7 +231,7 @@ $costItems = array(
 );
 foreach ($costItems as $ci) {
 	$pct = $annualEmployerCost > 0 ? round($ci[1]/$annualEmployerCost*100, 1) : 0;
-	print '<tr><td><span style="display:inline-block;width:10px;height:10px;background:'.$ci[2].';border-radius:2px;margin-right:5px"></span>'.$ci[0].'</td>';
+	print '<tr><td><span style="display:inline-block;width:10px;height:10px;background:'.$ci[2].';border-radius:2px;margin-right:5px"></span>'.dol_escape_htmltag($ci[0]).'</td>';
 	print '<td class="right">'.price($ci[1]).'</td><td class="right">'.$pct.'%</td></tr>';
 }
 print '</table></div>';
@@ -249,13 +271,14 @@ print '<td class="right"><b>'.price($annualFWL).'</b></td>';
 print '</tr>';
 print '</table></div></div>';
 ?>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<!-- Chart.js pinned to an exact version and checked by Subresource Integrity (SHA-384 of the file) -->
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js" integrity="sha384-e6nUZLBkQ86NJ6TVVKAeSaK8jWa3NhkYWZFomE39AvDbQWeie9PlQqM3pmYW5d1g" crossorigin="anonymous"></script>
 <script>
-const months = <?php echo json_encode(array_values($months_labels)); ?>;
-const grossData = <?php echo json_encode(array_values($gross_series)); ?>;
-const netData   = <?php echo json_encode(array_values($net_series)); ?>;
-const cpfData   = <?php echo json_encode(array_values($cpf_series)); ?>;
-const hcData    = <?php echo json_encode(array_values($hc_series)); ?>;
+const months   = <?php echo sghr_dashboard_json(array_values($months_labels)); ?>;
+const grossData = <?php echo sghr_dashboard_json(array_values($gross_series)); ?>;
+const netData   = <?php echo sghr_dashboard_json(array_values($net_series)); ?>;
+const cpfData   = <?php echo sghr_dashboard_json(array_values($cpf_series)); ?>;
+const hcData    = <?php echo sghr_dashboard_json(array_values($hc_series)); ?>;
 
 // Monthly trend bar chart
 new Chart(document.getElementById('payrollTrendChart'), {
@@ -263,18 +286,18 @@ new Chart(document.getElementById('payrollTrendChart'), {
     data: {
         labels: months,
         datasets: [
-            { label: '<?php echo $langs->trans('GrossSalary'); ?>', data: grossData, backgroundColor: 'rgba(25,118,210,0.7)', borderRadius: 4 },
-            { label: '<?php echo $langs->trans('NetPay'); ?>',      data: netData,   backgroundColor: 'rgba(39,174,96,0.7)',  borderRadius: 4 },
-            { label: '<?php echo $langs->trans('CPF'); ?>',         data: cpfData,   backgroundColor: 'rgba(230,126,34,0.7)', borderRadius: 4 },
+            { label: '<?php echo dol_escape_js($langs->trans('GrossSalary')); ?>', data: grossData, backgroundColor: 'rgba(25,118,210,0.7)', borderRadius: 4 },
+            { label: '<?php echo dol_escape_js($langs->trans('NetPay')); ?>',      data: netData,   backgroundColor: 'rgba(39,174,96,0.7)',  borderRadius: 4 },
+            { label: '<?php echo dol_escape_js($langs->trans('CPF')); ?>',         data: cpfData,   backgroundColor: 'rgba(230,126,34,0.7)', borderRadius: 4 },
         ]
     },
     options: { responsive: true, plugins: { legend: { position: 'top' } }, scales: { y: { beginAtZero: true } } }
 });
 
 // Citizenship donut
-const citLabels = <?php echo json_encode(array_keys(array_filter($citizenCounts))); ?>;
-const citData   = <?php echo json_encode(array_values(array_filter($citizenCounts))); ?>;
-const citColors = <?php echo json_encode(array_values(array_intersect_key($mixColors, array_filter($citizenCounts)))); ?>;
+const citLabels = <?php echo sghr_dashboard_json(array_keys(array_filter($citizenCounts))); ?>;
+const citData   = <?php echo sghr_dashboard_json(array_values(array_filter($citizenCounts))); ?>;
+const citColors = <?php echo sghr_dashboard_json(array_values(array_intersect_key($mixColors, array_filter($citizenCounts)))); ?>;
 if (citData.length > 0) {
     new Chart(document.getElementById('citizenChart'), {
         type: 'doughnut',
@@ -288,15 +311,15 @@ new Chart(document.getElementById('headcountChart'), {
     type: 'line',
     data: {
         labels: months,
-        datasets: [{ label: '<?php echo $langs->trans('Headcount'); ?>', data: hcData, borderColor: '#27ae60', backgroundColor: 'rgba(39,174,96,0.1)', fill: true, tension: 0.3 }]
+        datasets: [{ label: '<?php echo dol_escape_js($langs->trans('Headcount')); ?>', data: hcData, borderColor: '#27ae60', backgroundColor: 'rgba(39,174,96,0.1)', fill: true, tension: 0.3 }]
     },
     options: { responsive: true, scales: { y: { beginAtZero: true, ticks: { stepSize: 1 } } } }
 });
 
 // Cost pie
-const costLabels = <?php echo json_encode(array_column($costItems, 0)); ?>;
-const costVals   = <?php echo json_encode(array_column($costItems, 1)); ?>;
-const costColors = <?php echo json_encode(array_column($costItems, 2)); ?>;
+const costLabels = <?php echo sghr_dashboard_json(array_column($costItems, 0)); ?>;
+const costVals   = <?php echo sghr_dashboard_json(array_column($costItems, 1)); ?>;
+const costColors = <?php echo sghr_dashboard_json(array_column($costItems, 2)); ?>;
 new Chart(document.getElementById('costPieChart'), {
     type: 'pie',
     data: { labels: costLabels, datasets: [{ data: costVals, backgroundColor: costColors }] },

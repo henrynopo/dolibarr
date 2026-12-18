@@ -22,45 +22,77 @@ dol_include_once('sghr/class/employee.class.php');
 dol_include_once('sghr/lib/sghr.lib.php');
 
 if (!isModEnabled('sghr')) accessforbidden();
-if (!$user->admin && !$user->hasRight('sghr', 'employee', 'read')) accessforbidden();
+// Internal users only: the employee register (NRIC/FIN, salaries) never goes to an external third-party contact.
+if (empty($user->id) || $user->socid > 0) accessforbidden();
+// Company-wide register with NRIC/FIN and basic salary of every active employee: company-wide
+// payroll view right only. The employee directory read right alone opens no payroll data.
+if (sghr_get_payroll_scope($db, $user, 'view') !== 'all') accessforbidden();
 
-$langs->loadLangs(array('sghr@sghr', 'hrm'));
+// 'errors' carries the core error keys used below (ErrorBadParameters, Error)
+$langs->loadLangs(array('sghr@sghr', 'hrm', 'errors'));
 
 $entity     = (int)($conf->entity ?? 1);
 $action     = GETPOST('action', 'aZ09');
 $searchYear = GETPOSTINT('search_year') ?: (int)dol_print_date(dol_now(), '%Y');
+// A tampered year must never yield an empty or wrong file
+if ($searchYear < 1900 || $searchYear > 2100) {
+	setEventMessages($langs->trans('ErrorBadParameters'), null, 'errors');
+	header('Location: mom_oed.php'); exit;
+}
 
 // ── CSV Export ────────────────────────────────────────────────────────────────
+/**
+ * Quote one CSV cell holding free text / user-controlled data (name, NRIC/FIN, pass type,
+ * job title...): neutralise spreadsheet-formula payloads (= + - @, also when preceded by
+ * whitespace or control characters) and CR/LF/TAB record payloads, and double embedded quotes.
+ * Amount columns are never passed here: they stay numeric. Same neutraliser as
+ * cpf_csv_cell() of export/cpf_export.php (a page script, hence this local copy).
+ */
+function sghr_oed_csv_cell($value)
+{
+	$v = preg_replace('/[\r\n\t]+/', ' ', trim((string)$value));
+	$v = trim(preg_replace('/[\x00-\x1F\x7F]+/', '', $v));
+	return '"'.str_replace('"', '""', sgpayroll_csv_safe($v)).'"';
+}
+
 if ($action === 'export_oed') {
 	$sql  = "SELECT e.nric_fin, u.lastname, u.firstname, e.citizenship, e.pass_type,";
 	$sql .= " e.employment_type, e.job_title, e.basic_salary, e.date_employment,";
 	$sql .= " e.race";
 	$sql .= " FROM ".MAIN_DB_PREFIX."sgpayroll_employee e";
-	$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = e.fk_user";
+	$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = e.fk_user AND u.entity IN (".getEntity('user').")";
 	$sql .= " WHERE e.entity = ".$entity." AND u.statut = 1";
 	$sql .= " ORDER BY u.lastname, u.firstname";
 
 	$resql = $db->query($sql);
+	if (!$resql) {
+		// No file on a failed query: an empty return must never look like a valid one
+		dol_syslog('mom_oed: OED export query failed: '.$db->lasterror(), LOG_ERR);
+		setEventMessages($langs->trans('Error'), null, 'errors');
+		header('Location: mom_oed.php'); exit;
+	}
 	$lines  = array();
 	$lines[] = implode(',', array('"NRIC/FIN"','"Full Name"','"Citizenship"','"Pass Type"','"Employment Type"','"Job Title"','"Monthly Basic ($)"','"Date Joined"','"Race"'));
 	while ($obj = $db->fetch_object($resql)) {
 		$lines[] = implode(',', array(
-			'"'.dol_string_unaccent($obj->nric_fin ?? '').'"',
-			'"'.dol_string_unaccent(sgpayroll_csv_safe(sgpayroll_format_employee_name($obj->firstname, $obj->lastname))).'"',
-			'"'.($obj->citizenship ?? '').'"',
-			'"'.($obj->pass_type ?? 'N/A').'"',
-			'"'.($obj->employment_type ?? '').'"',
-			'"'.dol_string_unaccent($obj->job_title ?? '').'"',
+			sghr_oed_csv_cell(dol_string_unaccent($obj->nric_fin ?? '')),
+			sghr_oed_csv_cell(dol_string_unaccent(sgpayroll_format_employee_name($obj->firstname, $obj->lastname))),
+			sghr_oed_csv_cell($obj->citizenship ?? ''),
+			sghr_oed_csv_cell($obj->pass_type ?? 'N/A'),
+			sghr_oed_csv_cell($obj->employment_type ?? ''),
+			sghr_oed_csv_cell(dol_string_unaccent($obj->job_title ?? '')),
 			number_format((float)$obj->basic_salary, 2, '.', ''),
-			'"'.($obj->date_employment ?? '').'"',
-			'"'.($obj->race ?? '').'"',
+			sghr_oed_csv_cell($obj->date_employment ?? ''),
+			sghr_oed_csv_cell($obj->race ?? ''),
 		));
 	}
-	$filename = 'MOM_OED_Employment_'.sprintf('%04d', $searchYear).'.csv';
+	$filename = dol_sanitizeFileName('MOM_OED_Employment_'.sprintf('%04d', $searchYear).'.csv');
+	$output   = "\xEF\xBB\xBF".implode("\n", $lines); // UTF-8 BOM for Excel
 	header('Content-Type: text/csv; charset=utf-8');
 	header('Content-Disposition: attachment; filename="'.$filename.'"');
-	echo "\xEF\xBB\xBF"; // UTF-8 BOM for Excel
-	echo implode("\n", $lines);
+	header('X-Content-Type-Options: nosniff');
+	header('Content-Length: '.strlen($output));
+	echo $output;
 	exit;
 }
 
@@ -69,7 +101,7 @@ $sql  = "SELECT e.rowid, e.fk_user, e.nric_fin, e.citizenship, e.pass_type, e.pa
 $sql .= " e.employment_type, e.job_title, e.basic_salary, e.date_employment, e.race,";
 $sql .= " u.lastname, u.firstname, u.statut";
 $sql .= " FROM ".MAIN_DB_PREFIX."sgpayroll_employee e";
-$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = e.fk_user";
+$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = e.fk_user AND u.entity IN (".getEntity('user').")";
 $sql .= " WHERE e.entity = ".$entity." AND u.statut = 1";
 $sql .= " ORDER BY u.lastname, u.firstname";
 

@@ -20,14 +20,16 @@ dol_include_once('sghr/class/payrollcalc.class.php');
 dol_include_once('sghr/lib/sghr.lib.php');
 
 if (!isModEnabled("sghr")) accessforbidden();
+if (empty($user->id) || $user->socid > 0) accessforbidden(); // never anonymous, never external users
 $langs->loadLangs(array('sghr@sghr', 'users'));
 
-$fkUser = GETPOST('fk_user', 'int');
+$action = GETPOST('action', 'alpha');
+
+// create / add never target an existing user: a posted fk_user is ignored on these two actions
+$fkUser = ($action === 'create' || $action === 'add') ? 0 : GETPOSTINT('fk_user');
 if (empty($fkUser) && $action !== 'create' && $action !== 'add') {
 	$fkUser = $user->id;
 }
-
-$action = GETPOST('action', 'alpha');
 
 // Hooks
 $hookmanager->initHooks(array('sghremployeecard'));
@@ -37,16 +39,54 @@ $isSelf      = ($fkUser == $user->id);
 $canEditFull = $user->admin || $user->hasRight('sghr', 'employee', 'write');
 $canEditSelf = ($user->hasRight('sghr', 'employee', 'self_write') || $user->admin) && $isSelf;
 $canEdit     = $canEditFull || $canEditSelf;
-$canView     = $canEditFull || $user->hasRight('sghr', 'employee', 'read') || $isSelf;
+// View: HR rights, or own card WITH a self-service right (sghr_has_selfservice_access).
+// Self-service is never implicit: a logged-in user holding no sghr right gets 403, even on own card.
+$canView     = $canEditFull || $user->hasRight('sghr', 'employee', 'read') || ($isSelf && sghr_has_selfservice_access($db, $user));
 if (!$canView) accessforbidden();
+
+// Creating a Dolibarr user + profile is HR-only (never reachable through the self-service path) and
+// additionally requires the core "write users" right, exactly like user/card.php.
+$canCreateUser = $canEditFull && ($user->admin || $user->hasRight('user', 'user', 'write'));
+if (($action === 'create' || $action === 'add') && !$canCreateUser) accessforbidden();
+
+// Explicit CSRF layer on top of main.inc.php: every write action must be a POST carrying a valid token.
+$sghrIsPost = (isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] === 'POST');
+if (in_array($action, array('add', 'save', 'approve_changes', 'reject_changes'), true) && (!$sghrIsPost || !verifyToken(GETPOST('token', 'aZ09')))) {
+	setEventMessages($langs->trans('InvalidToken'), null, 'errors');
+	$action = '';
+}
+
+// Error texts of an object, escaped for setEventMessages() (raw database errors included), never empty
+$sghrErrorTexts = function ($object) use ($langs) {
+	$texts = array();
+	if (!empty($object->error) && is_scalar($object->error)) {
+		$texts[] = dol_escape_htmltag((string) $object->error);
+	}
+	if (!empty($object->errors) && is_array($object->errors)) {
+		foreach ($object->errors as $errLine) {
+			if (is_scalar($errLine) && (string) $errLine !== '') {
+				$texts[] = dol_escape_htmltag((string) $errLine);
+			}
+		}
+	}
+	if (empty($texts)) {
+		$texts[] = $langs->trans('ErrorSQL');
+	}
+	return $texts;
+};
 
 // Load Dolibarr User
 $empUser = new User($db);
-$empUser->fetch($fkUser);
+if ($fkUser > 0) {
+	// The Dolibarr user must exist and belong to the current entity space (never attach a profile to another entity's user)
+	if (!sghr_user_is_in_entity_scope($db, $fkUser)) accessforbidden();
+	$empUser->fetch($fkUser);
+}
 
 // Load SG payroll employee profile
 $emp = new SghrEmployee($db);
-$emp->fetchByUser($fkUser);
+// True only when the form displays the stored profile: save() may then apply its "complete profile" rules to the core user
+$profileLoaded = ($fkUser > 0 && $emp->fetchByUser($fkUser) > 0);
 if (empty($emp->fk_user)) {
 	$emp->fk_user = $fkUser;
 }
@@ -60,40 +100,53 @@ if ($fkUser > 0) {
 }
 
 // Normalize dates to timestamps for consistent rendering/saving behavior
-$dateProps = array('pr_start_date','dob','pass_expiry','passport_expiry','work_contract_date','probation_end_date','cessation_date');
-foreach($dateProps as $p) {
-    if (!empty($emp->$p) && !is_numeric($emp->$p)) {
-        $emp->$p = $db->jdate($emp->$p);
-    }
+$dateProps = array('pr_start_date', 'dob', 'pass_expiry', 'passport_expiry', 'work_contract_date', 'probation_end_date', 'cessation_date');
+foreach ($dateProps as $p) {
+	if (!empty($emp->$p) && !is_numeric($emp->$p)) {
+		$emp->$p = $db->jdate($emp->$p);
+	}
 }
+
+// Core-user concerns save() did not write (rights or never-blank rule): lang keys, shown as warnings
+$sghrShowCoreWarnings = function ($employee) use ($langs) {
+	foreach ((array) $employee->warnings as $warnKey) {
+		setEventMessages($langs->trans($warnKey), null, 'warnings');
+	}
+};
 
 // ── APPROVAL ACTIONS (HR ONLY) ───────────────────────────────────────────────
 if ($canEditFull && !empty($emp->pending_json)) {
-	if (in_array($action, array('approve_changes', 'reject_changes'), true) && !verifyToken(GETPOST('token', 'aZ09'))) {
-		setEventMessages($langs->trans('InvalidToken'), null, 'errors');
+	if (in_array($action, array('approve_changes', 'reject_changes'), true) && empty($user->admin) && $isSelf) {
+		// A non-administrator never processes a change request on own profile, even with the employee write right
+		setEventMessages($langs->trans('NotEnoughPermissions'), null, 'errors');
 		$action = '';
 	}
 	if ($action === 'approve_changes') {
 		$db->begin();
-		if ($emp->approveChangeRequest($user) > 0) {
+		// The class applies the change-request whitelist (CHANGE_REQUEST_FIELDS) and the core user rules of save()
+		$resApprove = $emp->approveChangeRequest($user);
+		if ($resApprove > 0) {
 			$db->commit();
 			setEventMessages($langs->trans('ChangesApproved'), null, 'mesgs');
+			$sghrShowCoreWarnings($emp);
 		} else {
 			$db->rollback();
-			setEventMessages($emp->error, null, 'errors');
+			setEventMessages('', ($resApprove < 0) ? $sghrErrorTexts($emp) : array($langs->trans('ErrorBadParameters')), 'errors');
 		}
 		header('Location: employee_card.php?fk_user='.$fkUser); exit;
 	}
 	if ($action === 'reject_changes') {
 		if ($emp->rejectChangeRequest() > 0) {
 			setEventMessages($langs->trans('ChangesRejected'), null, 'mesgs');
+		} else {
+			setEventMessages('', $sghrErrorTexts($emp), 'errors');
 		}
 		header('Location: employee_card.php?fk_user='.$fkUser); exit;
 	}
 }
 
 // ── SAVE / ADD ──────────────────────────────────────────────────────────────
-if ($action === 'add' && $canEdit) {
+if ($action === 'add' && $canCreateUser) {
 	$newUser = new User($db);
 	$newUser->firstname = GETPOST('firstname', 'alphanohtml');
 	$newUser->lastname  = GETPOST('lastname', 'alphanohtml');
@@ -103,11 +156,15 @@ if ($action === 'add' && $canEdit) {
 	$newUser->statut    = 1;
 	$newUser->entity    = $conf->entity;
 
+	if ($newUser->firstname === '' || $newUser->lastname === '' || $newUser->login === '' || $newUser->pass === '') {
+		setEventMessages($langs->trans('ErrorFieldRequired', $langs->transnoentitiesnoconv('Login').' / '.$langs->transnoentitiesnoconv('Password')), null, 'errors');
+		$action = 'create';
+	} else {
 	$db->begin();
 	$resUser = $newUser->create($user);
 	if ($resUser <= 0) {
 		$db->rollback();
-		setEventMessages($newUser->error, $newUser->errors, 'errors');
+		setEventMessages('', $sghrErrorTexts($newUser), 'errors');
 		$action = 'create';
 	} else {
 		$db->commit();
@@ -116,8 +173,10 @@ if ($action === 'add' && $canEdit) {
 		$empUser = $newUser;
 		$action = 'save';
 	}
+	}
 }
 
+// $canEdit here means: HR (any profile) or a self-service user saving THEIR OWN profile ($canEditSelf implies $isSelf).
 if ($action === 'save' && $canEdit) {
 	$emp->nric_fin          = GETPOST('nric_fin',           'alphanohtml');
 	$emp->id_type           = GETPOST('id_type',            'aZ');
@@ -145,7 +204,9 @@ if ($action === 'save' && $canEdit) {
 	$emp->probation_end_date= dol_mktime(0, 0, 0, GETPOSTINT('probation_end_datemonth'), GETPOSTINT('probation_end_dateday'), GETPOSTINT('probation_end_dateyear')) ?: null;
 	$emp->cessation_date    = dol_mktime(0, 0, 0, GETPOSTINT('cessation_datemonth'), GETPOSTINT('cessation_dateday'), GETPOSTINT('cessation_dateyear')) ?: null;
 	$emp->tax_residency     = GETPOST('tax_residency',      'aZ');
-	$emp->fk_supervisor     = GETPOST('fk_supervisor',      'int')     ?: null;
+	// Supervisor: 0 = none (the empty option of the select posts -1); validated before anything is saved or queued
+	$supervisorId = max(0, GETPOSTINT('fk_supervisor'));
+	$emp->fk_supervisor     = $supervisorId;
 	$emp->workdays_per_month = price2num(GETPOST('workdays_per_month', 'alpha'));
 
 	// Job Position (HR only) — stored as history records; latest is synced to core user.job
@@ -207,7 +268,20 @@ if ($action === 'save' && $canEdit) {
 
 	// Sync with Profile handled in $emp->save
 
+	// Supervisor must be a user of the entity space, other than the employee, and must not close a loop in the
+	// reporting line: an invalid value blocks the whole save (nothing is saved or queued)
 	$error = 0;
+	if ($supervisorId > 0) {
+		$supervisorReason = sghr_user_is_in_entity_scope($db, $supervisorId) ? $emp->validateSupervisor($supervisorId) : 'ErrorRecordNotFound';
+		if ($supervisorReason !== '') {
+			$error++;
+			setEventMessages($langs->trans($supervisorReason), null, 'errors');
+		}
+	}
+
+	// The form showed the stored profile: empty dates / supervisor, amounts and status are then deliberate values
+	// for the core user (see SghrEmployee::save()); the first save of a profile never rewrites core with empties
+	$emp->isCompleteProfile = $profileLoaded;
 	$db->begin();
 
 	if (!$error) {
@@ -215,7 +289,8 @@ if ($action === 'save' && $canEdit) {
 		$payYear  = (int) dol_print_date(dol_now(), '%Y');
 		$payMonth = (int) dol_print_date(dol_now(), '%m');
 		$sqlC = "SELECT SUM(total_ttc) as total FROM ".MAIN_DB_PREFIX."expensereport";
-		$sqlC .= " WHERE fk_user = ".(int)$fkUser;
+		$sqlC .= " WHERE entity IN (".getEntity('expensereport').")";
+		$sqlC .= " AND fk_user = ".(int)$fkUser;
 		$sqlC .= " AND fk_statut = 5"; // Approved (D22: 5=approved, 4=cancelled)
 		$sqlC .= " AND date_debut >= '".$db->idate(dol_get_first_day($payYear, $payMonth))."'";
 		$sqlC .= " AND date_debut <= '".$db->idate(dol_get_last_day($payYear, $payMonth))."'";
@@ -237,13 +312,18 @@ if ($action === 'save' && $canEdit) {
 			}
 			// Sensitive / pay-affecting fields need approval before taking effect on self-service edits.
 			// Numeric fields compare numerically (DB DECIMAL and price2num string formats differ).
-			$sensitiveFields = array('nric_fin', 'basic_salary', 'hourly_rate', 'bank_name', 'bank_branch_code', 'bank_account',
-				'allowances_json', 'contract_salary', 'workdays_per_month', 'exchange_rate', 'status', 'fk_supervisor');
+			// The list is the class whitelist (SghrEmployee::CHANGE_REQUEST_FIELDS): everything the payroll engine
+			// (SghrCalc::computePayrollLine) or the exports read from the profile, so an employee can never change
+			// directly a value that drives own CPF / SHG / tax / pay.
 			$changesToQueue = array();
-			foreach ($sensitiveFields as $fld) {
+			foreach (SghrEmployee::CHANGE_REQUEST_FIELDS as $fld) {
 				// Compare current object against original (since $emp is already mutated by GETPOST above)
 				$oldVal = (string)$origEmp->$fld;
 				$newVal = (string)$emp->$fld;
+				if ($fld === 'fk_supervisor') {
+					$oldVal = (string) (int) $oldVal;	// NULL and 0 both mean "no supervisor"
+					$newVal = (string) (int) $newVal;
+				}
 				$changed = (is_numeric($oldVal) && is_numeric($newVal)) ? ((float)$oldVal != (float)$newVal) : ($oldVal !== $newVal);
 				if ($changed) {
 					$changesToQueue[$fld] = $emp->$fld;
@@ -251,10 +331,35 @@ if ($action === 'save' && $canEdit) {
 					$emp->$fld = $origEmp->$fld;
 				}
 			}
+			// Fail-closed second whitelist: whatever the form carries, a self-service save may only
+			// write the fields of SELF_EDIT_FIELDS. Every other profile property that the POST changed
+			// is restored to its stored value and never written; a change of such a field is rejected
+			// as tampering, and only properties that are in the CHANGE_REQUEST_FIELDS queue (added
+			// above) reach the HR queue.
+			$alreadyCovered = array_merge(SghrEmployee::CHANGE_REQUEST_FIELDS, SghrEmployee::SELF_EDIT_FIELDS);
+			$droppedProps = array();
+			foreach (array_keys(get_class_vars("SghrEmployee")) as $prop) {
+				if ($prop === "db" || in_array($prop, $alreadyCovered, true)) continue;
+				if (!property_exists($emp, $prop) || !property_exists($origEmp, $prop)) continue;
+				$oldVal = (string) $origEmp->$prop;
+				$newVal = (string) $emp->$prop;
+				$changed = (is_numeric($oldVal) && is_numeric($newVal)) ? ((float)$oldVal != (float)$newVal) : ($oldVal !== $newVal);
+				if (!$changed) continue;
+				$emp->$prop = $origEmp->$prop;	// never written: back to the stored value
+				if (!isset($changesToQueue[$prop]) && is_scalar($emp->$prop)) {
+					// Unknown property changed outside both whitelists: dropped, never written.
+					// submitChangeRequest() would drop it anyway (it filters to CHANGE_REQUEST_FIELDS),
+					// so nothing is queued — this is a restore-only safety net.
+					$droppedProps[] = $prop;
+				}
+			}
+			if (!empty($droppedProps)) {
+				dol_syslog('sgpayroll employee_card: self-service attempt to change non-whitelisted properties ('.implode(',', $droppedProps).') ignored for user '.$emp->id, LOG_WARNING);
+			}
 			if (!empty($changesToQueue)) {
 				if ($emp->submitChangeRequest($changesToQueue) < 0) {
 					$error++;
-					setEventMessages($emp->error, null, 'errors');
+					setEventMessages('', $sghrErrorTexts($emp), 'errors');
 				} else {
 					setEventMessages($langs->trans('ChangesQueuedForApproval'), null, 'warnings');
 				}
@@ -287,16 +392,18 @@ if ($action === 'save' && $canEdit) {
 				if ($changed && trim((string)$jobpos_title) !== '') {
 					$resJob = $emp->addJobPositionHistory($fkUser, $jobpos_title, $jobpos_start_ts, $jobpos_end_ts, $jobpos_salary, $user, $emp->contract_currency, (float)$emp->contract_salary);
 					if ($resJob < 0) {
-						setEventMessages($langs->trans('PositionHistory').': '.$emp->error, null, 'warnings');
+						setEventMessages($langs->trans('PositionHistory').': '.implode(' ', $sghrErrorTexts($emp)), null, 'warnings');
 					}
 				}
 			}
 
 			$db->commit();
 			setEventMessages($langs->trans('RecordSaved'), null, 'mesgs');
+			// Core-user concerns save() did not write (statut / supervisor / never-blank rule)
+			$sghrShowCoreWarnings($emp);
 		} else {
 			$error++;
-			setEventMessages($emp->error, null, 'errors');
+			setEventMessages('', $sghrErrorTexts($emp), 'errors');
 		}
 	}
 
@@ -328,20 +435,67 @@ $form = new Form($db);
 // Tabs
 $head = array();
 if ($fkUser > 0) {
-	$head = sghr_employee_prepare_head($fkUser);
-	dol_fiche_head($head, 'hr', '', 0, '');
-} else {
-	dol_fiche_head($head, 'hr', '', 0, '');
+	$head = sghr_employee_prepare_head($fkUser, $user);
 }
+print dol_get_fiche_head($head, 'hr', '', 0, '');
 
 // ── PENDING CHANGES BANNER ──────────────────────────────────────────────────
 if (!empty($emp->pending_json)) {
 	$changes = json_decode($emp->pending_json, true);
+	if (!is_array($changes)) $changes = array();
 	print '<div class="warning">';
 	if ($canEditFull) {
+		// Label of each profile field (same wording as the form below)
+		$pendingLabelKeys = array(
+			'nric_fin' => 'NricFin', 'id_type' => 'IdType', 'citizenship' => 'Citizenship', 'pr_start_date' => 'PrStartDate', 'dob' => 'Dob',
+			'race' => 'Race', 'is_muslim' => 'IsMuslim', 'gender' => 'Gender', 'tax_residency' => 'TaxResidency', 'fk_cost_centre' => 'CostCentre',
+			'pass_number' => 'PassNumber', 'pass_expiry' => 'PassExpiry', 'passport_number' => 'PassportNumber', 'passport_expiry' => 'PassportExpiry',
+			'employment_type' => 'EmploymentType', 'pass_type' => 'PassType', 'work_contract_date' => 'WorkContractDate',
+			'probation_end_date' => 'ProbationEndDate', 'cessation_date' => 'CessationDate', 'fk_supervisor' => 'Supervisor', 'status' => 'EmployeeStatus',
+			'basic_salary' => 'Salary', 'hourly_rate' => 'HourlyRate', 'contract_salary' => 'ContractSalary', 'contract_currency' => 'ContractCurrency',
+			'exchange_rate' => 'ExchangeRate', 'allowances_json' => 'StandardAllowances', 'workdays_per_month' => 'WorkDaysOverride',
+			'weekly_schedule' => 'WeeklySchedule', 'payment_mode' => 'PaymentMode', 'bank_name' => 'BankName', 'bank_branch_code' => 'BankBranchCode',
+			'bank_account' => 'BankAccount', 'shg_opt_out_cdac' => 'ShgOptOut', 'shg_opt_out_ecf' => 'ShgOptOut', 'shg_opt_out_mbmf' => 'ShgOptOut',
+			'shg_opt_out_sinda' => 'ShgOptOut',
+		);
+		$pendingMoney = array('basic_salary', 'hourly_rate', 'contract_salary');
+		$pendingBool  = array('is_muslim', 'shg_opt_out_cdac', 'shg_opt_out_ecf', 'shg_opt_out_mbmf', 'shg_opt_out_sinda');
+		$pendingDateProps = array('pr_start_date', 'dob', 'pass_expiry', 'passport_expiry', 'work_contract_date', 'probation_end_date', 'cessation_date');
+
+		// Resolve the ids referenced by queued changes with ONE query per table (never a query inside a loop)
+		$pendingNames = array('fk_supervisor' => array(), 'fk_cost_centre' => array());
+		$pendingIds = array('fk_supervisor' => array(), 'fk_cost_centre' => array());
+		foreach ($changes as $k => $v) {
+			if (isset($pendingIds[$k]) && (int) $v > 0) $pendingIds[$k][(int) $v] = (int) $v;
+		}
+		$pendingNameSql = array(
+			'fk_supervisor'  => "SELECT rowid, CONCAT(firstname, ' ', lastname) AS name FROM ".MAIN_DB_PREFIX."user WHERE rowid IN (%s) AND entity IN (".getEntity('user').")",
+			'fk_cost_centre' => "SELECT rowid, CONCAT(code, ' - ', label) AS name FROM ".MAIN_DB_PREFIX."sgpayroll_cost_centre WHERE rowid IN (%s) AND entity IN (0, ".(int) $conf->entity.")",
+		);
+		foreach ($pendingNameSql as $k => $sqlBase) {
+			if (empty($pendingIds[$k])) continue;
+			$resqlName = $db->query(sprintf($sqlBase, implode(',', $pendingIds[$k])));
+			if ($resqlName) {
+				while ($objName = $db->fetch_object($resqlName)) $pendingNames[$k][(int) $objName->rowid] = $objName->name;
+			}
+		}
+
+		// Human readable (and escaped) value of a profile field
+		$showPendingValue = function ($k, $v) use ($pendingDateProps, $pendingMoney, $pendingBool, $pendingNames, $langs) {
+			if (isset($pendingNames[$k])) return dol_escape_htmltag(isset($pendingNames[$k][(int) $v]) ? $pendingNames[$k][(int) $v] : (string) $v);
+			if (in_array($k, $pendingDateProps, true)) return empty($v) ? '&mdash;' : dol_escape_htmltag(dol_print_date((int) $v, 'day'));
+			if (in_array($k, $pendingBool, true)) return $langs->trans(((int) $v) ? 'Yes' : 'No');
+			if ($k === 'status') return $langs->trans(((int) $v) ? 'Active' : 'Inactive');
+			if (in_array($k, $pendingMoney, true)) return price((float) $v);
+			if ($k === 'exchange_rate') return dol_escape_htmltag(number_format((float) $v, 4));
+			return dol_escape_htmltag((string) $v);
+		};
+
 		print '<strong>'.$langs->trans('PendingChangesFromEmployee').'</strong><ul>';
 		foreach ($changes as $k => $v) {
-			print '<li>'.dol_escape_htmltag($langs->trans($k)).': <span class="opacitymedium">'.dol_escape_htmltag((string)$emp->$k).'</span> &rarr; <strong>'.(is_numeric($v)?price($v):dol_escape_htmltag((string)$v)).'</strong></li>';
+			// Same whitelist as the approval: a key outside SghrEmployee::CHANGE_REQUEST_FIELDS is never applied, so never shown
+			if (!in_array($k, SghrEmployee::CHANGE_REQUEST_FIELDS, true) || !is_scalar($v)) continue;
+			print '<li>'.dol_escape_htmltag($langs->trans(isset($pendingLabelKeys[$k]) ? $pendingLabelKeys[$k] : $k)).': <span class="opacitymedium">'.$showPendingValue($k, $emp->$k).'</span> &rarr; <strong>'.$showPendingValue($k, $v).'</strong></li>';
 		}
 		print '</ul>';
 		print '<form method="POST" action="employee_card.php" style="display:inline">';
@@ -429,9 +583,7 @@ $ts = is_numeric($emp->pr_start_date) ? $emp->pr_start_date : ((!empty($emp->pr_
 if ($ro) {
 	$html_pr_start = ($ts !== '') ? dol_print_date($ts, 'day') : '';
 } else {
-	ob_start();
-	$form->select_date($ts, 'pr_start_date', 0, 0, 1, 'pr_start_date');
-	$html_pr_start = ob_get_clean();
+	$html_pr_start = $form->selectDate($ts, 'pr_start_date', 0, 0, 1, 'pr_start_date');
 }
 f($langs->trans('PrStartDate'), $html_pr_start);
 
@@ -440,9 +592,7 @@ $ts = is_numeric($emp->dob) ? $emp->dob : ((!empty($emp->dob) && !in_array($emp-
 if ($ro) {
 	$html_dob = ($ts !== '') ? dol_print_date($ts, 'day') : '';
 } else {
-	ob_start();
-	$form->select_date($ts, 'dob', 0, 0, 1, 'dob');
-	$html_dob = ob_get_clean();
+	$html_dob = $form->selectDate($ts, 'dob', 0, 0, 1, 'dob');
 }
 f($langs->trans('Dob'), $html_dob, false, '', true);
 
@@ -526,9 +676,7 @@ $ts = is_numeric($emp->pass_expiry) ? $emp->pass_expiry : ((!empty($emp->pass_ex
 if ($ro) {
 	$html_pass_exp = ($ts !== '') ? dol_print_date($ts, 'day') : '';
 } else {
-	ob_start();
-	$form->select_date($ts, 'pass_expiry', 0, 0, 1, 'pass_expiry');
-	$html_pass_exp = ob_get_clean();
+	$html_pass_exp = $form->selectDate($ts, 'pass_expiry', 0, 0, 1, 'pass_expiry');
 }
 f($langs->trans('PassExpiry'), $html_pass_exp);
 
@@ -541,9 +689,7 @@ $ts = is_numeric($emp->passport_expiry) ? $emp->passport_expiry : ((!empty($emp-
 if ($ro) {
 	$html_passport_exp = ($ts !== '') ? dol_print_date($ts, 'day') : '';
 } else {
-	ob_start();
-	$form->select_date($ts, 'passport_expiry', 0, 0, 1, 'passport_expiry');
-	$html_passport_exp = ob_get_clean();
+	$html_passport_exp = $form->selectDate($ts, 'passport_expiry', 0, 0, 1, 'passport_expiry');
 }
 f($langs->trans('PassportExpiry'), $html_passport_exp);
 
@@ -552,9 +698,7 @@ $ts = is_numeric($emp->work_contract_date) ? $emp->work_contract_date : ((!empty
 if ($ro) {
 	$html_contract_date = ($ts !== '') ? dol_print_date($ts, 'day') : '';
 } else {
-	ob_start();
-	$form->select_date($ts, 'work_contract_date', 0, 0, 1, 'work_contract_date');
-	$html_contract_date = ob_get_clean();
+	$html_contract_date = $form->selectDate($ts, 'work_contract_date', 0, 0, 1, 'work_contract_date');
 }
 f($langs->trans('WorkContractDate'), $html_contract_date, false, '', true);
 
@@ -563,9 +707,7 @@ $ts = is_numeric($emp->probation_end_date) ? $emp->probation_end_date : ((!empty
 if ($ro) {
 	$html_probation_end = ($ts !== '') ? dol_print_date($ts, 'day') : '';
 } else {
-	ob_start();
-	$form->select_date($ts, 'probation_end_date', 0, 0, 1, 'probation_end_date');
-	$html_probation_end = ob_get_clean();
+	$html_probation_end = $form->selectDate($ts, 'probation_end_date', 0, 0, 1, 'probation_end_date');
 }
 f($langs->trans('ProbationEndDate'), $html_probation_end);
 
@@ -574,23 +716,22 @@ $ts = is_numeric($emp->cessation_date) ? $emp->cessation_date : ((!empty($emp->c
 if ($ro) {
 	$html_cessation_date = ($ts !== '') ? dol_print_date($ts, 'day') : '';
 } else {
-	ob_start();
-	$form->select_date($ts, 'cessation_date', 0, 0, 1, 'cessation_date');
-	$html_cessation_date = ob_get_clean();
+	$html_cessation_date = $form->selectDate($ts, 'cessation_date', 0, 0, 1, 'cessation_date');
 }
 f($langs->trans('CessationDate'), $html_cessation_date, false, '', true);
 
-// Supervisor
+// Supervisor: only users of the entity space, never the employee themself. -1 = no selection (an empty selected
+// value would make select_dolusers() preselect the current user); 'default' keeps the list inside getEntity('user')
 if ($ro) {
-    if ($emp->fk_supervisor > 0) {
-        $sup = new User($db);
-        $sup->fetch($emp->fk_supervisor);
-        $html_sup = $sup->getNomUrl(1);
-    } else {
-        $html_sup = $langs->trans('None');
-    }
+	if ($emp->fk_supervisor > 0 && sghr_user_is_in_entity_scope($db, $emp->fk_supervisor)) {
+		$sup = new User($db);
+		$sup->fetch($emp->fk_supervisor);
+		$html_sup = $sup->getNomUrl(1);
+	} else {
+		$html_sup = $langs->trans('None');
+	}
 } else {
-    $html_sup = $form->select_dolusers($emp->fk_supervisor, 'fk_supervisor', 1, array($fkUser));
+	$html_sup = $form->select_dolusers(($emp->fk_supervisor > 0 ? (int) $emp->fk_supervisor : -1), 'fk_supervisor', 1, array((int) $fkUser), 0, '', '', 'default');
 }
 f($langs->trans('Supervisor'), $html_sup, false, '', true);
 
@@ -704,12 +845,8 @@ if ($ro || !$canEditFull) {
 	else $period .= ' → '.$langs->trans('Ongoing');
 	f($langs->trans('Period'), $period, false, '', true);
 } else {
-	ob_start();
-	$form->select_date($current_job_start_ts, 'jobpos_start', 0, 0, 1, 'jobpos_start');
-	$startHtml = ob_get_clean();
-	ob_start();
-	$form->select_date($current_job_end_ts, 'jobpos_end', 0, 0, 1, 'jobpos_end');
-	$endHtml = ob_get_clean();
+	$startHtml = $form->selectDate($current_job_start_ts, 'jobpos_start', 0, 0, 1, 'jobpos_start');
+	$endHtml = $form->selectDate($current_job_end_ts, 'jobpos_end', 0, 0, 1, 'jobpos_end');
 	f($langs->trans('Period'), $langs->trans('DateStart').' '.$startHtml.' &nbsp; '.$langs->trans('DateEnd').' '.$endHtml, false, '', true);
 }
 
@@ -726,18 +863,8 @@ if ($ro) {
 		f($langs->trans('ExchangeRate'), number_format($emp->exchange_rate, 4));
 	}
 } else {
-	$mc_path = DOL_DOCUMENT_ROOT.'/core/class/html.formmulticurrency.class.php';
-	ob_start();
-	if (!empty($conf->multicurrency->enabled) && file_exists($mc_path)) {
-		require_once $mc_path;
-		$formmc = new FormMultiCurrency($db);
-		$res_curr = $form->selectarray('contract_currency', $formmc->get_list_currencies(), $emp->contract_currency, 1, 0, 0, 'class="flat" style="min-width: 200px;"');
-		if ($res_curr) echo $res_curr;
-	} else {
-		$res_curr = $form->select_currency($emp->contract_currency, 'contract_currency');
-		if ($res_curr) echo $res_curr;
-	}
-	$html_curr = ob_get_clean();
+	// Core dictionary of currencies (llx_currencies, entity-aware). The option value is the ISO code.
+	$html_curr = $form->selectCurrency($emp->contract_currency, 'contract_currency', 2);
 	f($langs->trans('ContractCurrency'), $html_curr);
 
 	$html_contract = '<input type="text" name="contract_salary" value="'.price2num($emp->contract_salary).'" class="flat width150 right">';
@@ -873,9 +1000,12 @@ if ($canEdit) {
 		print '<a href="employee_card.php?fk_user='.$fkUser.'" class="butActionRefused">'.$langs->trans('Cancel').'</a>';
 	}
 }
-print '<a href="employee_list.php" class="butActionRefused">'.$langs->trans('Back').'</a>';
+// The employee directory is HR-only; self-service users go back to the module landing page
+$backUrl = $user->hasRight('sghr', 'employee', 'read') ? 'employee_list.php' : 'index.php';
+print '<a href="'.$backUrl.'" class="butActionRefused">'.$langs->trans('Back').'</a>';
 print '</div>';
 print '</form>';
+print dol_get_fiche_end();
 
 llxFooter();
 $db->close();

@@ -23,12 +23,15 @@ class CvSkill extends Commonobject{
 
 		$sql  = "INSERT INTO " . MAIN_DB_PREFIX .get_class($this)." ( ";
 
+		$sql_column = '';
+		$sql_value = '';
 		foreach ($insert as $column => $value) {
-			$alias = (is_numeric($value)) ? "" : "'";
-			if($value != ""){
-				$sql_column .= " , `".$column."`";
-				$sql_value .= " , ".$alias.$value.$alias;
-			}
+			if (!is_scalar($value) || $value === '') continue;
+			$column = preg_replace('/[^a-zA-Z0-9_]/', '', $column);
+			if ($column === '') continue;
+			// Plain decimal values are kept unquoted, any other value is escaped as a single-quoted string (SQL injection fix).
+			$sql_column .= " , `".$column."`";
+			$sql_value .= (is_numeric($value) && preg_match('/^-?\d+(\.\d+)?$/D', (string) $value)) ? " , ".$value : " , '".$this->db->escape((string) $value)."'";
 		}
 
 		$sql .= substr($sql_column, 2)." ) VALUES ( ".substr($sql_value, 2)." )";
@@ -37,7 +40,7 @@ class CvSkill extends Commonobject{
 		if (!$resql) {
 			$this->db->rollback();
 			$this->errors[] = 'Error '.get_class($this).' '. $this->db->lasterror();
-    	print_r($this->errors);die();
+    	dol_syslog(__METHOD__.' '.$this->db->lasterror(), LOG_ERR);
 			return 0;
 		} 
 		// return $this->db->db->insert_id;
@@ -53,15 +56,19 @@ class CvSkill extends Commonobject{
 
         $sql = 'UPDATE ' . MAIN_DB_PREFIX .get_class($this). ' SET ';
 
+        global $conf;
         if (count($data) && is_array($data))
             foreach ($data as $key => $val) {
-                $val = is_numeric($val) ? $val : "'". $val ."'";
-                $val = ($val == '') ? 'NULL' : $val;
+                $key = preg_replace('/[^a-zA-Z0-9_]/', '', $key);
+                if ($key === '' || (!is_scalar($val) && $val !== null)) continue;
+                // Plain decimal values are kept unquoted, any other value is escaped as a single-quoted string (SQL injection fix).
+                if (is_numeric($val) && preg_match('/^-?\d+(\.\d+)?$/D', (string) $val)) $val = (string) $val;
+                else $val = "'".$this->db->escape((string) $val)."'";
                 $sql .= "`". $key. "` = ". $val .",";
             }
 
         $sql  = substr($sql, 0, -1);
-        $sql .= ' WHERE rowid = ' . $id;
+        $sql .= ' WHERE rowid = ' . (int) $id . ' AND entity = ' . (int) $conf->entity;
         // die($sql);
 
         $resql = $this->db->query($sql);
@@ -78,7 +85,8 @@ class CvSkill extends Commonobject{
 	{
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
-		$sql 	= 'DELETE FROM ' . MAIN_DB_PREFIX .get_class($this).' WHERE rowid = ' . $this->rowid;
+		global $conf;
+		$sql 	= 'DELETE FROM ' . MAIN_DB_PREFIX .get_class($this).' WHERE rowid = ' . (int) $this->rowid.' AND entity = ' . (int) $conf->entity;
 		$resql 	= $this->db->query($sql);
 		
 		if (!$resql) {
@@ -105,14 +113,14 @@ class CvSkill extends Commonobject{
 		}
 		
 		if (!empty($sortfield)) {
-			$sql .= $this->db->order($sortfield, $sortorder);
+			$sql .= $this->db->order(preg_replace('/[^a-zA-Z0-9_]/', '', $sortfield), preg_match('/^(asc|desc)$/i', $sortorder) ? strtoupper($sortorder) : 'ASC');
 		}
 
 		if (!empty($limit)) {
 			if($offset==1)
-				$sql .= " limit ".$limit;
+				$sql .= " limit ".(int) $limit;
 			else
-				$sql .= " limit ".$offset.",".$limit;				
+				$sql .= " limit ".(int) $offset.",".(int) $limit;				
 		}
 
 		// die($sql);
@@ -152,7 +160,7 @@ class CvSkill extends Commonobject{
 		global $conf;
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
-		$sql = 'SELECT * FROM ' . MAIN_DB_PREFIX .get_class($this). ' WHERE rowid = ' . $id;
+		$sql = 'SELECT * FROM ' . MAIN_DB_PREFIX .get_class($this). ' WHERE rowid = ' . (int) $id;
 		$sql .= ' AND entity='.$conf->entity;
 		$resql = $this->db->query($sql);
 		if ($resql) {
@@ -195,7 +203,9 @@ class CvSkill extends Commonobject{
 	    $moreforfilter.='<select width="100%" '.$attr.' class="flat" id="select_'.$id.'" name="'.$name.'">';
 	    if ($showempty) $moreforfilter.='<option value="0">&nbsp;</option>';
 
-    	$sql = "SELECT ".$val.",".$opt." FROM ".MAIN_DB_PREFIX.get_class($this);
+    	$val = preg_replace('/[^a-zA-Z0-9_]/', '', $val);
+    	$opt = preg_replace('/[^a-zA-Z0-9_]/', '', $opt);
+    	$sql = "SELECT `".$val."`,`".$opt."` FROM ".MAIN_DB_PREFIX.get_class($this);
 		$sql .= ' WHERE entity='.$conf->entity;
 
 		//echo $sql."<br>";
@@ -205,9 +215,9 @@ class CvSkill extends Commonobject{
 			$num = $this->db->num_rows($resql);
 
 			while ($obj = $this->db->fetch_object($resql)) {
-				$moreforfilter.='<option value="'.$obj->$val.'"';
+				$moreforfilter.='<option value="'.dol_escape_htmltag($obj->$val).'"';
 	            if ($obj->$val == $selected) $moreforfilter.=' selected';
-	            $moreforfilter.='>'.$obj->$opt.'</option>';
+	            $moreforfilter.='>'.dol_escape_htmltag($obj->$opt).'</option>';
 			}
 			$this->db->free($resql);
 		}
@@ -247,7 +257,7 @@ class CvSkill extends Commonobject{
             $result .= $linkstart;
             if ($withpicto) 
                 $result.= '<img height="16" src="'.dol_buildpath('/sghr/cv/img/object_ecv.png',2).'" >&nbsp;';
-            if ($withpicto != 2) $result.= 'cvbb'.$this->name;
+            if ($withpicto != 2) $result.= 'cvbb'.dol_escape_htmltag($this->name);
         }
 
         $result .= $linkend;
@@ -295,7 +305,7 @@ class CvSkill extends Commonobject{
     public function getYears($debut="debut")
     {
     	global $conf;
-        $sql = 'SELECT YEAR('.$debut.') as years FROM ' . MAIN_DB_PREFIX.get_class($this);
+        $sql = 'SELECT YEAR('.preg_replace('/[^a-zA-Z0-9_]/', '', $debut).') as years FROM ' . MAIN_DB_PREFIX.get_class($this);
 		$sql .= ' WHERE entity='.$conf->entity;
         $resql = $this->db->query($sql);
         $years = array();
@@ -313,7 +323,7 @@ class CvSkill extends Commonobject{
     public function getmonth($year)
     {
     	global $conf;
-        $sql = 'SELECT MONTH(debut) as years FROM ' . MAIN_DB_PREFIX.get_class($this).' WHERE YEAR(debut) = '.$year;
+        $sql = 'SELECT MONTH(debut) as years FROM ' . MAIN_DB_PREFIX.get_class($this).' WHERE YEAR(debut) = '.(int) $year;
         $sql .= ' WHERE entity='.$conf->entity;
         $resql  = $this->db->query($sql);
         $years = array();
@@ -330,18 +340,26 @@ class CvSkill extends Commonobject{
 
 	
 
-	public function select_competances($id=''){
-		
-	    $Skill =  new Skill($this->db);
+	/**
+	 * Options (<option> tags only, the caller prints the <select>) of the skills of the current entity.
+	 *
+	 * @param  int|string $id       Skill rowid to preselect (any other value preselects nothing)
+	 * @param  string     $htmlname Accepted for call compatibility with the other select_*() helpers; unused: the caller owns the <select> tag
+	 * @return string                HTML options
+	 */
+	public function select_competances($id = '', $htmlname = ''){
 
-		$select.='<option value="0" ></option>';
+	    $Skill =  new Skill($this->db);
+		$id = is_array($id) ? 0 : (int) $id;
+
+		$select = '<option value="0" ></option>';
 		$Skill->fetchAll();
    		$nb= count($Skill->rows);
-   		for ($i=0; $i < $nb; $i++) { 
+   		for ($i=0; $i < $nb; $i++) {
    			$item = $Skill->rows[$i];
-			$select.='<option value="'.$item->rowid.'" ';
-			if($item->rowid == $id){ $select.='selected';}
-			$select.='>'.$item->name.' </option>';
+			$select.='<option value="'.((int) $item->rowid).'" ';
+			if((int) $item->rowid === $id && $id > 0){ $select.='selected';}
+			$select.='>'.dol_escape_htmltag((string) $item->name).' </option>';
    		}
 	    return $select;
 	}
@@ -349,14 +367,18 @@ class CvSkill extends Commonobject{
 	public function id_competances($id=0){
 		global $conf;
 		$ids=[];
-	   	$competance="SELECT DISTINCT rowid FROM ".MAIN_DB_PREFIX."CvSkill";
-	   	$competance .= ' WHERE entity='.$conf->entity;
+	   	$competance="SELECT DISTINCT rowid FROM ".MAIN_DB_PREFIX.get_class($this);
+	   	$competance .= ' WHERE entity = '.(int) $conf->entity;
 	   	if($id){
 			$cvProfile = new Cv($this->db);
 			$cvProfile->fetch($id);
-	   		$competance.=" WHERE fk_ecv=".$id." AND fk_user =".$cvProfile->fk_user;
+	   		$competance.=" AND fk_ecv=".(int) $id." AND fk_user =".(int) $cvProfile->fk_user;
 	   	}
 	   	$resql = $this->db->query($competance);
+	   	if (!$resql) {
+	   		dol_syslog(__METHOD__.' '.$this->db->lasterror(), LOG_ERR);
+	   		return $ids;
+	   	}
 	   	while ($obj = $this->db->fetch_object($resql)) {
 			$ids[]=$obj->rowid;
 		}

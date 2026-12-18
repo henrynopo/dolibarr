@@ -5,6 +5,9 @@ if (! $res && file_exists("../../../../main.inc.php")) $res=@include("../../../.
 if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../../../../main.inc.php"); // sghr deeper
 if (! $res && file_exists("../main.inc.php")) $res=@include("../main.inc.php");       // For root directory
 if (! $res && file_exists("../../main.inc.php")) $res=@include("../../main.inc.php"); // For "custom
+if (! $res) { die('Include of main fails'); }
+dol_include_once('/sghr/lib/sghr.lib.php');
+if (!isModEnabled('sghr') || empty($user->id) || $user->socid > 0 || (!$user->admin && !sghr_user_has_right($user, 'rec->read'))) accessforbidden();
 
 
 dol_include_once('/sghr/recruitment/class/JobPosition.class.php');
@@ -21,12 +24,12 @@ $modname = $langs->trans("analyses");
 $Candidate = new Candidate($db);
 $CandidateStage = new CandidateStage($db);
 $JobPosition = new JobPosition($db);
-$id_poste=GETPOST('id_poste');
+$id_poste = (int) GETPOST('id_poste', 'int');
 
 $morejs  = array();
 llxHeader(array(), $modname,'','','','',$morejs,0,0);
 
-print_fiche_titre($modname);
+print load_fiche_titre($modname);
 
 
 
@@ -48,20 +51,20 @@ print ' <div class="board div_rapports" style="width:100% !important">';
 			print '</td>';
 			for ($i=0; $i < $nb_poste; $i++) { 
 				$poste = $JobPosition->rows[$i];
-				print '<td style="width:10% ;color: #6b6969;" align="center"  ><b>'.$poste->label.'</b></td>';
+				print '<td style="width:10% ;color: #6b6969;" align="center"  ><b>'.dol_escape_htmltag($poste->label).'</b></td>';
 			}
 			print '<td style="width:10%" align="center" ><b>Total</b></td>';
 
 		print '</tr>';
-		$nbT_2=[];
+		$nbT_2 = array();
+		$nb = 0; // defined even when the company has no job position yet
 		for ($i=0; $i < $nb_etapes; $i++) { 
 			$etape = $CandidateStage->rows[$i];
 			$nbT_1=0;
 			print '<tr>';
-				print '<td align="" style="color: #6b6969;"><b>'.$langs->trans($etape->label).'</b></td>';
+				print '<td align="" style="color: #6b6969;"><b>'.dol_escape_htmltag($langs->trans($etape->label)).'</b></td>';
 				for ($j=0; $j < $nb_poste; $j++) { 
 					$poste_ = $JobPosition->rows[$j];
-					$nbT_1+=$nb;
 					$nb=0;
 					$nbT_2[$poste_->rowid]=0;
 					for ($k=0; $k < $nb_candidature; $k++) { 
@@ -73,6 +76,8 @@ print ' <div class="board div_rapports" style="width:100% !important">';
 							}
 						}
 					}
+					// Row total = the cells of this stage (it used to be summed one column early and miss the last one)
+					$nbT_1 += $nb;
 					print '<td align="center">'.$nb.'</td>';
 				}
 				print '<td align="center">'.$nbT_1.'</td>';

@@ -82,6 +82,59 @@ class SghrEmployee extends CommonObject
 	/** @var string Last SQL query executed (for debug) */
 	public $lastSql;
 
+	/**
+	 * True when the object carries the complete profile the user has reviewed (the employee form of an
+	 * existing profile, the approval of a change request): an empty date, an empty supervisor, a zero amount
+	 * and the login status are then deliberate values written to the core user.
+	 * False (default) = partial writer (candidate conversion, API, first save of a profile): an empty value
+	 * means "not given", the core column is left untouched and statut is never written.
+	 * @var bool
+	 */
+	public $isCompleteProfile = false;
+
+	/**
+	 * Lang keys of the core-user concerns save() did not write (rights rule or never-blank rule).
+	 * Reset at the start of save(); the pages show them with setEventMessages($langs->trans($key), null, 'warnings').
+	 * @var string[]
+	 */
+	public $warnings = array();
+
+	/**
+	 * Profile fields a self-service change request may carry: submitChangeRequest() keeps only those and
+	 * approveChangeRequest() applies only those, whatever the stored payload contains.
+	 * Keep in sync with the sensitive fields of employee_card.php.
+	 */
+	const CHANGE_REQUEST_FIELDS = array(
+		// identity / residency
+		'nric_fin', 'id_type', 'citizenship', 'pr_start_date', 'dob', 'race', 'is_muslim', 'gender', 'tax_residency', 'fk_cost_centre',
+		// travel / identity documents (a self-service edit of a document number or expiry is HR-reviewed too)
+		'pass_number', 'pass_expiry', 'passport_number', 'passport_expiry',
+		// employment
+		'employment_type', 'pass_type', 'work_contract_date', 'probation_end_date', 'cessation_date', 'fk_supervisor', 'status',
+		// pay
+		'basic_salary', 'hourly_rate', 'contract_salary', 'contract_currency', 'exchange_rate', 'allowances_json', 'workdays_per_month',
+		'weekly_schedule', 'payment_mode',
+		// bank
+		'bank_name', 'bank_branch_code', 'bank_account',
+		// SHG contributions
+		'shg_opt_out_cdac', 'shg_opt_out_ecf', 'shg_opt_out_mbmf', 'shg_opt_out_sinda',
+	);
+
+	/**
+	 * Profile fields a save() may write IMMEDIATELY, without a change request (self-service only).
+	 * Everything else the form carries must go through CHANGE_REQUEST_FIELDS when the writer is a
+	 * self-service employee: this list is the whitelist applied on the save path itself (fail closed).
+	 * Keep in sync with CHANGE_REQUEST_FIELDS: the two lists must not overlap and must together
+	 * cover every profile property (employee_card.php re-checks both).
+	 *
+	 * @var string[]
+	 */
+	const SELF_EDIT_FIELDS = array(
+		// identity: contact-adjacent demographics only (no document numbers, no residency status,
+		// no gender: gender travels with the NRIC/FIN identity data and stays HR-reviewed)
+		'race', 'is_muslim',
+	);
+
 	/** @var array<string,bool> */
 	private $tableExistsCache = array();
 
@@ -144,6 +197,21 @@ class SghrEmployee extends CommonObject
 	}
 
 	/**
+	 * Entity predicate of the core bank lines (llx_user_rib) of an entity-filtered user.
+	 * Core creates every bank line with entity 1 whatever the current entity
+	 * (UserBankAccount::create() writes no entity) and reads them by user without
+	 * entity filter: 0 and 1 are therefore values core can have written, the current
+	 * entity covers the lines written by this module. The join on the user row
+	 * carries the entity restriction.
+	 *
+	 * @return string  SQL fragment, e.g. " IN (0, 1, 2)"
+	 */
+	private function ribEntityPredicate()
+	{
+		return " IN (0, 1, ".(int) $this->entity.")";
+	}
+
+	/**
 	 * Load employee record by fk_user.
 	 * @param  int  $userId  Dolibarr user ID
 	 * @return int  1 if found, 0 if not found, -1 on error
@@ -155,10 +223,15 @@ class SghrEmployee extends CommonObject
 		$sql .= " u.dateemployment as core_dateemployment, u.dateemploymentend as core_cessation_date, u.fk_user as core_supervisor, u.statut as core_status, ";
 		$sql .= " rib.bank as core_bank_name, rib.number as core_bank_account, rib.bic as core_bank_bic ";
 		$sql .= " FROM ".MAIN_DB_PREFIX."sgpayroll_employee e";
-		$sql .= " LEFT JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = e.fk_user";
-		$sql .= " LEFT JOIN ".MAIN_DB_PREFIX."user_rib rib ON rib.fk_user = e.fk_user";
+		// Entity-scoped joins: the user row of another entity is never selected; the bank line
+		// ("first bank line wins") is restricted by ribEntityPredicate()
+		$sql .= " LEFT JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = e.fk_user AND u.entity IN (".getEntity('user').")";
+		$sql .= " LEFT JOIN ".MAIN_DB_PREFIX."user_rib rib ON rib.fk_user = e.fk_user AND rib.entity".$this->ribEntityPredicate();
 		$sql .= " WHERE e.fk_user = ".(int)$userId;
 		$sql .= " AND e.entity = ".(int)$this->entity;
+		// Several bank lines / legacy entity-0 rows are possible in core: deterministic choice
+		// (own entity first, then oldest row)
+		$sql .= " ORDER BY e.entity DESC, rib.entity DESC, rib.rowid ASC";
 
 		$res = $this->db->query($sql);
 		if (!$res) {
@@ -166,22 +239,26 @@ class SghrEmployee extends CommonObject
 			return -1;
 		}
 		if ($this->db->num_rows($res) === 0 && !isModEnabled('multicompany')) {
+			$this->db->free($res);
 			// Without multicompany, accept entity 0 or 1 (legacy or default)
 			$sql2  = "SELECT e.*, u.gender as core_gender, u.job as core_job, ";
 			$sql2 .= " u.salary as core_salary, u.thm as core_thm, u.birth as core_dob, ";
 			$sql2 .= " u.dateemployment as core_dateemployment, u.dateemploymentend as core_cessation_date, u.fk_user as core_supervisor, u.statut as core_status, ";
 			$sql2 .= " rib.bank as core_bank_name, rib.number as core_bank_account, rib.bic as core_bank_bic ";
 			$sql2 .= " FROM ".MAIN_DB_PREFIX."sgpayroll_employee e";
-			$sql2 .= " LEFT JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = e.fk_user";
-			$sql2 .= " LEFT JOIN ".MAIN_DB_PREFIX."user_rib rib ON rib.fk_user = e.fk_user";
+			$sql2 .= " LEFT JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = e.fk_user AND u.entity IN (".getEntity('user').")";
+			$sql2 .= " LEFT JOIN ".MAIN_DB_PREFIX."user_rib rib ON rib.fk_user = e.fk_user AND rib.entity".$this->ribEntityPredicate();
 			$sql2 .= " WHERE e.fk_user = ".(int)$userId;
 			$sql2 .= " AND e.entity IN (0, 1)";
+			$sql2 .= " ORDER BY e.entity DESC, rib.entity DESC, rib.rowid ASC";
 			$res = $this->db->query($sql2);
 		}
 		if (!$res || $this->db->num_rows($res) === 0) {
+			if ($res) $this->db->free($res);
 			return 0;
 		}
 		$obj = $this->db->fetch_object($res);
+		$this->db->free($res);
 
 		// Prioritize core data if available
 		if (isset($obj->core_salary)) $obj->basic_salary = $obj->core_salary;
@@ -203,12 +280,24 @@ class SghrEmployee extends CommonObject
 	}
 
 	/**
-	 * Create or update employee record.
-	 * @param  User  $user  Current Dolibarr user
-	 * @return int   rowid on success, -1 on error
+	 * Create or update employee record and mirror the shared fields onto the core user (llx_user, llx_user_rib).
+	 *
+	 * Core user rules (details in syncCoreUser() and syncCoreBankAccount()):
+	 * - statut and fk_user (supervisor) are written only by an administrator or a writer holding the core
+	 *   right user->user->write; a non-administrator never changes the statut of an administrator account;
+	 * - an existing core value is never replaced by an empty one, except a date (also supervisor and amounts)
+	 *   deliberately emptied by the complete profile ($isCompleteProfile = true);
+	 * - every core read and write carries the entity predicate (getEntity('user'));
+	 * - each skipped concern adds a lang key to $this->warnings.
+	 *
+	 * @param  User  $user  Current Dolibarr user (writer)
+	 * @return int   rowid on success, -1 on error ($this->error set)
 	 */
 	public function save($user)
 	{
+		$this->warnings = array();
+		$this->error = '';
+
 		// Normalize date fields to timestamps if they are strings (from fetch)
 		$dateFields = array('pr_start_date', 'dob', 'pass_expiry', 'passport_expiry', 'work_contract_date', 'probation_end_date', 'cessation_date');
 		foreach ($dateFields as $df) {
@@ -217,13 +306,19 @@ class SghrEmployee extends CommonObject
 			}
 		}
 
-		// Determine insert or update
+		// Determine insert or update (profile rows are always read and written by fk_user + entity)
 		$existing = 0;
-		$sql = "SELECT rowid FROM ".MAIN_DB_PREFIX."sgpayroll_employee WHERE fk_user = ".(int)$this->fk_user." AND entity = ".(int)$this->entity;
+		$storedSupervisor = 0;
+		$sql = "SELECT rowid, fk_supervisor FROM ".MAIN_DB_PREFIX."sgpayroll_employee WHERE fk_user = ".(int)$this->fk_user." AND entity = ".(int)$this->entity;
 		$res = $this->db->query($sql);
-		if ($res && $this->db->num_rows($res) > 0) {
-			$existing = $this->db->fetch_object($res)->rowid;
-			$this->id = $existing; // Ensure ID is set for update
+		if ($res) {
+			if ($this->db->num_rows($res) > 0) {
+				$obj = $this->db->fetch_object($res);
+				$existing = (int) $obj->rowid;
+				$storedSupervisor = (int) $obj->fk_supervisor;
+				$this->id = $existing; // Ensure ID is set for update
+			}
+			$this->db->free($res);
 		}
 
 		$fields = array(
@@ -259,7 +354,7 @@ class SghrEmployee extends CommonObject
 			'status'            => (int)$this->status,
 			'entity'            => (int)$this->entity,
 			'pending_json'      => $this->pending_json,
-			'fk_supervisor'     => (int)$this->fk_supervisor ?: 'NULL',
+			'fk_supervisor'     => ((int) $this->fk_supervisor > 0 ? (int) $this->fk_supervisor : 'NULL'),
 			'workdays_per_month'=> (float)$this->workdays_per_month,
 			'contract_currency' => $this->contract_currency,
 			'contract_salary'   => (float)$this->contract_salary,
@@ -267,51 +362,19 @@ class SghrEmployee extends CommonObject
 			'allowances_json'   => $this->allowances_json,
 			'fk_cost_centre'    => (int)$this->fk_cost_centre,
 		);
-		dol_syslog('sgpayroll SghrEmployee::save() fields: '.json_encode($fields), LOG_DEBUG);
+		// Ids only: $fields carries NRIC, passport, bank account and salary, never log its values
+		dol_syslog('sgpayroll SghrEmployee::save() fk_user='.(int)$this->fk_user.' existing='.(int)$existing.' entity='.(int)$this->entity, LOG_DEBUG);
 
 		$this->db->begin();
 
-		// 1. Sync to Core Dolibarr User table
-		// Require proper date formatting for Dolibarr DB
-		// Properties are now guaranteed to be timestamps (or null)
-		$db_dob = $this->dob ? "'".$this->db->idate($this->dob)."'" : 'NULL';
-		$db_employment = $this->work_contract_date ? "'".$this->db->idate($this->work_contract_date)."'" : 'NULL';
-		$db_cessation  = $this->cessation_date ? "'".$this->db->idate($this->cessation_date)."'" : 'NULL';
-
-		$sql_user = "UPDATE ".MAIN_DB_PREFIX."user SET ";
-		$sql_user .= " salary = ".(float)$this->basic_salary;
-		$sql_user .= ", thm = ".(float)$this->hourly_rate;
-		if ($this->job_position_current !== null) {
-			$sql_user .= ", job = '".$this->db->escape($this->job_position_current)."'";
-		}
-		$sql_user .= ", birth = ".$db_dob;
-		$sql_user .= ", gender = ".($this->gender ? "'".$this->db->escape($this->gender)."'" : 'NULL');
-		$sql_user .= ", dateemployment = ".$db_employment;
-		$sql_user .= ", dateemploymentend = ".$db_cessation;
-		$sql_user .= ", fk_user = ".((int)$this->fk_supervisor ?: 'NULL');
-		$sql_user .= ", statut = ".(int)$this->status;
-		$sql_user .= " WHERE rowid = ".(int)$this->fk_user;
-		if (!$this->db->query($sql_user)) {
-			$this->error = $this->db->lasterror();
+		// 1. Sync to Core Dolibarr User table (rights, never-blank and entity rules inside)
+		if ($this->syncCoreUser($user, $storedSupervisor) < 0) {
 			$this->db->rollback();
 			return -1;
 		}
 
-		// 2. Sync to Core Dolibarr User RIB table
-		$sql_rib_check = "SELECT rowid FROM ".MAIN_DB_PREFIX."user_rib WHERE fk_user = ".(int)$this->fk_user;
-		$res_rib = $this->db->query($sql_rib_check);
-		if ($res_rib && $this->db->num_rows($res_rib) > 0) {
-			$sql_rib = "UPDATE ".MAIN_DB_PREFIX."user_rib SET ";
-			$sql_rib .= " bank = '".$this->db->escape($this->bank_name)."'";
-			$sql_rib .= ", number = '".$this->db->escape($this->bank_account)."'";
-			$sql_rib .= ", bic = '".$this->db->escape($this->bank_branch_code)."'";
-			$sql_rib .= " WHERE fk_user = ".(int)$this->fk_user;
-		} else {
-			$sql_rib = "INSERT INTO ".MAIN_DB_PREFIX."user_rib (fk_user, bank, number, bic, entity) VALUES (";
-			$sql_rib .= (int)$this->fk_user.", '".$this->db->escape($this->bank_name)."', '".$this->db->escape($this->bank_account)."', '".$this->db->escape($this->bank_branch_code)."', ".(int)$this->entity.")";
-		}
-		if (!$this->db->query($sql_rib)) {
-			$this->error = $this->db->lasterror();
+		// 2. Sync to Core Dolibarr User RIB table (never blank an existing bank line)
+		if ($this->syncCoreBankAccount() < 0) {
 			$this->db->rollback();
 			return -1;
 		}
@@ -328,7 +391,8 @@ class SghrEmployee extends CommonObject
 			}
 			$setSql[] = "fk_user_modif = ".(int)$user->id;
 			$setSql[] = "tms = '".$this->db->idate(dol_now())."'";
-			$sql = "UPDATE ".MAIN_DB_PREFIX."sgpayroll_employee SET ".implode(', ', $setSql)." WHERE rowid = ".(int)$existing;
+			// $existing was selected by fk_user + entity; the predicate is repeated so the row is never written outside its entity
+			$sql = "UPDATE ".MAIN_DB_PREFIX."sgpayroll_employee SET ".implode(', ', $setSql)." WHERE rowid = ".(int)$existing." AND entity = ".(int)$this->entity;
 			if (!$this->db->query($sql)) {
 				$this->error = $this->db->lasterror();
 				$this->db->rollback();
@@ -359,6 +423,275 @@ class SghrEmployee extends CommonObject
 
 		$this->db->commit();
 		return $this->id;
+	}
+
+	/**
+	 * Mirror the shared fields onto the core user row (llx_user), inside the transaction opened by save().
+	 *
+	 * Rules:
+	 * - the row is read and written with the entity predicate getEntity('user'); a user outside the current
+	 *   entity space is an error, never silently skipped;
+	 * - statut and fk_user (supervisor) are written only by an administrator or a writer holding the core right
+	 *   user->user->write, and a non-administrator never changes the statut of an administrator account;
+	 * - an existing core value is never replaced by an empty one: job and gender are kept; a date, the
+	 *   supervisor or an amount left empty is written only when $isCompleteProfile is true (deliberate value);
+	 * - each skipped concern adds its lang key to $this->warnings.
+	 *
+	 * @param  User  $writer            Dolibarr user performing the save
+	 * @param  int   $storedSupervisor  fk_supervisor currently stored in the profile row
+	 * @return int   1 on success, -1 on error ($this->error set, raw text to be escaped by the caller)
+	 */
+	private function syncCoreUser($writer, $storedSupervisor)
+	{
+		global $langs;
+
+		$sql = "SELECT admin, statut, fk_user, job, gender, birth, dateemployment, dateemploymentend, salary, thm";
+		$sql .= " FROM ".MAIN_DB_PREFIX."user";
+		// Same rule as the reads (u.entity IN getEntity('user')): never read nor rewrite a user of another entity.
+		// getEntity() and not a plain "current entity": in transverse mode every user sits in entity 1.
+		$sql .= " WHERE rowid = ".(int) $this->fk_user." AND entity IN (".getEntity('user').")";
+		$res = $this->db->query($sql);
+		if (!$res) {
+			$this->error = $this->db->lasterror();
+			return -1;
+		}
+		if ($this->db->num_rows($res) === 0) {
+			$this->db->free($res);
+			$this->error = $langs->transnoentitiesnoconv('ErrorRecordNotFound');
+			return -1;
+		}
+		$core = $this->db->fetch_object($res);
+		$this->db->free($res);
+
+		$complete = (bool) $this->isCompleteProfile;
+		$isAdmin = is_object($writer) && !empty($writer->admin);
+		$canWriteProtected = $isAdmin || (is_object($writer) && $writer->hasRight('user', 'user', 'write'));
+
+		// Supervisor: a user of the entity space, never the employee, never closing a loop in the reporting line
+		$supervisor = ((int) $this->fk_supervisor > 0) ? (int) $this->fk_supervisor : 0;
+		if ($supervisor > 0 && ($supervisor !== (int) $core->fk_user || $supervisor !== (int) $storedSupervisor)) {
+			$reason = $this->validateSupervisor($supervisor);
+			if ($reason !== '') {
+				$this->error = $langs->transnoentitiesnoconv($reason);
+				return -1;
+			}
+		}
+
+		$set = array();
+
+		// Amounts: 0 is "not given" for a partial writer and a real amount for the complete profile
+		if ((float) $this->basic_salary != 0.0 || $complete) {
+			$set['salary'] = (float) $this->basic_salary;
+		}
+		if ((float) $this->hourly_rate != 0.0 || $complete) {
+			$set['thm'] = (float) $this->hourly_rate;
+		}
+
+		// Free text is never replaced by an empty value
+		$job = trim((string) $this->job_position_current);
+		if ($job !== '') {
+			$set['job'] = "'".$this->db->escape($job)."'";
+		} elseif ($complete && $core->job !== null && trim((string) $core->job) !== '') {
+			$this->warnings[] = 'SghrWarnCoreJobKept';
+		}
+		$gender = trim((string) $this->gender);
+		if ($gender !== '') {
+			$set['gender'] = "'".$this->db->escape($gender)."'";
+		} elseif ($complete && $core->gender !== null && trim((string) $core->gender) !== '') {
+			$this->warnings[] = 'SghrWarnCoreGenderKept';
+		}
+
+		// Dates: always written when given; empty means "deliberately cleared" for the complete profile only
+		$coreDates = array('dob' => 'birth', 'work_contract_date' => 'dateemployment', 'cessation_date' => 'dateemploymentend');
+		foreach ($coreDates as $prop => $col) {
+			if (!empty($this->$prop)) {
+				$set[$col] = "'".$this->db->idate($this->$prop)."'";
+			} elseif ($complete) {
+				$set[$col] = 'NULL';
+			}
+		}
+
+		// Supervisor (core fk_user): core write right required
+		if ($supervisor !== (int) $core->fk_user && ($supervisor > 0 || $complete)) {
+			if (!$canWriteProtected) {
+				$this->warnings[] = 'SghrWarnCoreSupervisorNotWritten';
+			} else {
+				$set['fk_user'] = ($supervisor > 0) ? $supervisor : 'NULL';
+			}
+		}
+
+		// Login status (core statut): core write right required, administrator only for an administrator account
+		if ($complete && (($this->status ? 1 : 0) !== (int) $core->statut)) {
+			if (!$canWriteProtected) {
+				$this->warnings[] = 'SghrWarnCoreStatusNotWritten';
+			} elseif (!empty($core->admin) && !$isAdmin) {
+				$this->warnings[] = 'SghrWarnCoreAdminStatusNotWritten';
+			} else {
+				$set['statut'] = ($this->status ? 1 : 0);
+			}
+		}
+
+		if (empty($set)) {
+			return 1;	// nothing to change on the core user
+		}
+		$parts = array();
+		foreach ($set as $col => $val) {
+			$parts[] = $col." = ".$val;	// column names are hard-coded above, values are numeric or already quoted
+		}
+		$sql = "UPDATE ".MAIN_DB_PREFIX."user SET ".implode(', ', $parts);
+		$sql .= " WHERE rowid = ".(int) $this->fk_user;
+		$sql .= " AND entity IN (".getEntity('user').")";
+		if (!$this->db->query($sql)) {
+			$this->error = $this->db->lasterror();
+			return -1;
+		}
+		return 1;
+	}
+
+	/**
+	 * Mirror the bank details onto the core bank line (llx_user_rib), inside the transaction opened by save().
+	 * Only the lines of this user inside ribEntityPredicate() are touched, only the non-empty fields are
+	 * written (an existing value is never replaced by an empty one) and nothing is created when every field
+	 * is empty.
+	 *
+	 * @return int  1 on success, -1 on error ($this->error set)
+	 */
+	private function syncCoreBankAccount()
+	{
+		$values = array(
+			'bank'   => trim((string) $this->bank_name),
+			'number' => trim((string) $this->bank_account),
+			'bic'    => trim((string) $this->bank_branch_code),
+		);
+
+		// Bank lines of this user inside ribEntityPredicate() only: never rewrite the bank line of another entity.
+		// Same order as the reads (own entity first, then oldest row): the first line is the one core shows.
+		$sql = "SELECT rowid, bank, number, bic FROM ".MAIN_DB_PREFIX."user_rib";
+		$sql .= " WHERE fk_user = ".(int) $this->fk_user." AND entity".$this->ribEntityPredicate();
+		$sql .= " ORDER BY entity DESC, rowid ASC";
+		$res = $this->db->query($sql);
+		if (!$res) {
+			$this->error = $this->db->lasterror();
+			return -1;
+		}
+		$lines = array();
+		while ($obj = $this->db->fetch_object($res)) {
+			$lines[] = $obj;
+		}
+		$this->db->free($res);
+
+		$set = array();
+		foreach ($values as $col => $val) {
+			if ($val !== '') {
+				$set[$col] = "'".$this->db->escape($val)."'";
+			}
+		}
+
+		if (empty($lines)) {
+			// Nothing to add when the profile carries no bank detail at all
+			if (empty($set)) {
+				return 1;
+			}
+			$sql = "INSERT INTO ".MAIN_DB_PREFIX."user_rib (fk_user, bank, number, bic, entity) VALUES (";
+			$sql .= (int) $this->fk_user.", '".$this->db->escape($values['bank'])."', '".$this->db->escape($values['number'])."', '".$this->db->escape($values['bic'])."', ".(int) $this->entity.")";
+			if (!$this->db->query($sql)) {
+				$this->error = $this->db->lasterror();
+				return -1;
+			}
+			return 1;
+		}
+
+		if ($this->isCompleteProfile) {
+			foreach ($values as $col => $val) {
+				if ($val === '' && $lines[0]->{$col} !== null && trim((string) $lines[0]->{$col}) !== '') {
+					$this->warnings[] = 'SghrWarnCoreBankKept';	// an existing bank detail is kept, not blanked
+					break;
+				}
+			}
+		}
+		if (empty($set)) {
+			return 1;	// only empty values: the core line is kept as it is
+		}
+		$parts = array();
+		foreach ($set as $col => $val) {
+			$parts[] = $col." = ".$val;
+		}
+		$sql = "UPDATE ".MAIN_DB_PREFIX."user_rib SET ".implode(', ', $parts);
+		$sql .= " WHERE fk_user = ".(int) $this->fk_user." AND entity".$this->ribEntityPredicate();
+		if (!$this->db->query($sql)) {
+			$this->error = $this->db->lasterror();
+			return -1;
+		}
+		return 1;
+	}
+
+	/**
+	 * May $supervisorId be the supervisor of this employee?
+	 * The supervisor must be a user of the entity space, not the employee themself, and must not close a loop
+	 * in the reporting line. The chain is read with ONE query (both parent sources: core llx_user.fk_user and
+	 * profile fk_supervisor, like sghr_get_subordinate_ids()) and walked in memory, 10 levels max.
+	 *
+	 * @param  int    $supervisorId  Proposed supervisor (0 = none: always valid)
+	 * @return string               '' when valid, else the lang key of the reason ($this->error holds the SQL error if any)
+	 */
+	public function validateSupervisor($supervisorId)
+	{
+		$supervisorId = (int) $supervisorId;
+		$employeeId = (int) $this->fk_user;
+		if ($supervisorId <= 0) {
+			return '';
+		}
+		if ($supervisorId === $employeeId) {
+			return 'SghrErrSupervisorIsSelf';
+		}
+
+		$sql = "SELECT u.rowid, u.fk_user, e.fk_supervisor";
+		$sql .= " FROM ".MAIN_DB_PREFIX."user u";
+		$sql .= " LEFT JOIN ".MAIN_DB_PREFIX."sgpayroll_employee e ON e.fk_user = u.rowid AND e.entity = ".(int) $this->entity;
+		$sql .= " WHERE u.entity IN (".getEntity('user').")";
+		$res = $this->db->query($sql);
+		if (!$res) {
+			$this->error = $this->db->lasterror();
+			return 'ErrorSQL';	// fail closed
+		}
+		$parents = array();	// user id => list of parent ids (both sources)
+		while ($obj = $this->db->fetch_object($res)) {
+			$list = array();
+			if ((int) $obj->fk_user > 0) {
+				$list[] = (int) $obj->fk_user;
+			}
+			if ((int) $obj->fk_supervisor > 0) {
+				$list[] = (int) $obj->fk_supervisor;
+			}
+			$parents[(int) $obj->rowid] = $list;
+		}
+		$this->db->free($res);
+
+		if (!isset($parents[$supervisorId])) {
+			return 'SghrErrSupervisorNotFound';	// not a user of the entity space
+		}
+
+		// Walk upwards from the proposed supervisor: meeting the employee means the employee would end up
+		// supervising themself through the chain
+		$seen = array($supervisorId => 1);
+		$frontier = array($supervisorId);
+		for ($level = 0; $level < 10 && !empty($frontier); $level++) {
+			$next = array();
+			foreach ($frontier as $id) {
+				foreach (isset($parents[$id]) ? $parents[$id] : array() as $parent) {
+					if ($parent === $employeeId) {
+						return 'SghrErrSupervisorCycle';
+					}
+					if (isset($seen[$parent])) {
+						continue;
+					}
+					$seen[$parent] = 1;
+					$next[] = $parent;
+				}
+			}
+			$frontier = $next;
+		}
+		return '';
 	}
 
 	/**
@@ -425,8 +758,10 @@ class SghrEmployee extends CommonObject
 		$sql .= " u.dateemployment as core_dateemployment, u.dateemploymentend as core_cessation_date, u.fk_user as core_supervisor, u.statut as core_status, ";
 		$sql .= " rib.bank as core_bank_name, rib.number as core_bank_account, rib.bic as core_bank_bic ";
 		$sql .= " FROM ".MAIN_DB_PREFIX."sgpayroll_employee e";
-		$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = e.fk_user";
-		$sql .= " LEFT JOIN ".MAIN_DB_PREFIX."user_rib rib ON rib.fk_user = e.fk_user";
+		// Entity-scoped joins: the user row of another entity is never selected
+		$sql .= " INNER JOIN ".MAIN_DB_PREFIX."user u ON u.rowid = e.fk_user AND u.entity IN (".getEntity('user').")";
+		// Same predicate as ribEntityPredicate() (not callable here: static method)
+		$sql .= " LEFT JOIN ".MAIN_DB_PREFIX."user_rib rib ON rib.fk_user = e.fk_user AND rib.entity IN (0, 1, ".(int) $entity.")";
 		$sql .= " WHERE e.entity = ".$entity;
 		
 		if (!empty($filters['status'])) {
@@ -440,11 +775,17 @@ class SghrEmployee extends CommonObject
 		if (!empty($filters['employment_type'])) {
 			$sql .= " AND e.employment_type = '".$db->escape($filters['employment_type'])."'";
 		}
-		$sql .= " ORDER BY u.lastname, u.firstname";
+		// Deterministic bank line of each employee (own entity first, then oldest row)
+		$sql .= " ORDER BY u.lastname, u.firstname, e.rowid, rib.entity DESC, rib.rowid ASC";
 
 		$res  = $db->query($sql);
 		$objs = array();
+		$seen = array(); // One object per employee: several core bank lines of one user must not duplicate them
 		while ($res && $obj = $db->fetch_object($res)) {
+			if (isset($seen[(int) $obj->rowid])) {
+				continue;
+			}
+			$seen[(int) $obj->rowid] = 1;
 			// Prioritize core data if available
 			if (isset($obj->core_salary)) $obj->basic_salary = $obj->core_salary;
 			if (isset($obj->core_thm))    $obj->hourly_rate  = $obj->core_thm;
@@ -466,6 +807,7 @@ class SghrEmployee extends CommonObject
 			$emp->login     = $obj->login;
 			$objs[]         = $emp;
 		}
+		if ($res) $db->free($res);
 		return $objs;
 	}
 
@@ -490,8 +832,12 @@ class SghrEmployee extends CommonObject
 
 		$res = $this->db->query($sql);
 		if (!$res) return null;
-		if ($this->db->num_rows($res) === 0) return null;
+		if ($this->db->num_rows($res) === 0) {
+			$this->db->free($res);
+			return null;
+		}
 		$obj = $this->db->fetch_object($res);
+		$this->db->free($res);
 		return array(
 			'rowid'            => (int) $obj->rowid,
 			'date_start'       => $obj->date_start,
@@ -538,6 +884,7 @@ class SghrEmployee extends CommonObject
 				'contract_salary'  => ($hasContract && isset($obj->contract_salary)) ? (float) $obj->contract_salary : (float) $obj->salary_sgd,
 			);
 		}
+		$this->db->free($res);
 		return $out;
 	}
 
@@ -587,11 +934,12 @@ class SghrEmployee extends CommonObject
 	}
 
 	/**
-	 * Fetch one job position history row (scoped to user+entity).
+	 * Fetch one job position history row, bounded by rowid + fk_user + entity.
+	 * No fallback on another key: a row of another user or another entity does not exist for the caller.
 	 *
 	 * @param int $userId
 	 * @param int $rowid
-	 * @return array|null
+	 * @return array|null  null when the row is not in the scope (or the table is missing)
 	 */
 	public function fetchJobPositionHistoryRow($userId, $rowid)
 	{
@@ -605,20 +953,16 @@ class SghrEmployee extends CommonObject
 		$sql .= " AND entity = ".(int)$this->entity;
 		$sql .= " LIMIT 1";
 		$res = $this->db->query($sql);
-		if ($res && $this->db->num_rows($res) > 0) {
-			$obj = $this->db->fetch_object($res);
-		} else {
-			// Fallback: try without entity
-			$sql2  = "SELECT rowid, date_start, date_end, job_position, salary_sgd";
-			if ($hasContract) $sql2 .= ", contract_currency, contract_salary";
-			$sql2 .= " FROM ".MAIN_DB_PREFIX."sgpayroll_employee_jobpos";
-			$sql2 .= " WHERE rowid = ".(int)$rowid;
-			$sql2 .= " AND fk_user = ".(int)$userId;
-			$sql2 .= " LIMIT 1";
-			$res2 = $this->db->query($sql2);
-			if (!$res2 || $this->db->num_rows($res2) === 0) return null;
-			$obj = $this->db->fetch_object($res2);
+		if (!$res) {
+			$this->error = $this->db->lasterror();
+			return null;
 		}
+		if ($this->db->num_rows($res) === 0) {
+			$this->db->free($res);
+			return null;
+		}
+		$obj = $this->db->fetch_object($res);
+		$this->db->free($res);
 
 		return array(
 			'rowid'            => (int) $obj->rowid,
@@ -679,52 +1023,19 @@ class SghrEmployee extends CommonObject
 			$this->error = $this->db->lasterror();
 			return -1;
 		}
-		
-		// Consider success if query ran, even if 0 rows affected (e.g. updating same data)
-		// Try fallbacks if entity or user mismatch
-		if ($this->db->affected_rows($res) < 1) {
-			// Fallback 1: try without entity
-			$sql2  = "UPDATE ".MAIN_DB_PREFIX."sgpayroll_employee_jobpos SET";
-			$sql2 .= " date_start = ".$dbStart;
-			$sql2 .= ", date_end = ".$dbEnd;
-			$sql2 .= ", job_position = '".$this->db->escape($jobPosition)."'";
-			$sql2 .= ", salary_sgd = ".((float)$salarySgd);
-			if ($hasContract) {
-				$sql2 .= ", contract_currency = '".$this->db->escape($ccy)."'";
-				$sql2 .= ", contract_salary = ".((float)$contractSalary);
-			}
-			$sql2 .= ", fk_user_modif = ".(int)$actor->id;
-			$sql2 .= " WHERE rowid = ".(int)$rowid." AND fk_user = ".(int)$userId;
-			$res2 = $this->db->query($sql2);
-			if (!$res2 || $this->db->affected_rows($res2) < 1) {
-				// Fallback 2: rowid only (last resort)
-				$sql3  = "UPDATE ".MAIN_DB_PREFIX."sgpayroll_employee_jobpos SET";
-				$sql3 .= " date_start = ".$dbStart;
-				$sql3 .= ", date_end = ".$dbEnd;
-				$sql3 .= ", job_position = '".$this->db->escape($jobPosition)."'";
-				$sql3 .= ", salary_sgd = ".((float)$salarySgd);
-				if ($hasContract) {
-					$sql3 .= ", contract_currency = '".$this->db->escape($ccy)."'";
-					$sql3 .= ", contract_salary = ".((float)$contractSalary);
-				}
-				$sql3 .= ", fk_user_modif = ".(int)$actor->id;
-				$sql3 .= " WHERE rowid = ".(int)$rowid;
-				$res3 = $this->db->query($sql3);
-				if (!$res3 || $this->db->affected_rows($res3) < 1) {
-					// Final check: if query was successful but 0 rows, it might just be identical data
-					// We return success if the record exists but nothing changed.
-					if ($this->fetchJobPositionHistoryRow($userId, $rowid)) return 1;
-					
-					$this->error = 'No row updated';
-					return -1;
-				}
-			}
+
+		// 0 affected row = an unchanged row (MySQL does not count it) or no row in the scope
+		// rowid + fk_user + entity. No fallback on another key: the scoped read decides.
+		if ($this->db->affected_rows($res) < 1 && $this->fetchJobPositionHistoryRow($userId, $rowid) === null) {
+			$this->error = 'No row updated';
+			return -1;
 		}
 		return 1;
 	}
 
 	/**
-	 * Delete one job position history row.
+	 * Delete one job position history row, bounded by rowid + fk_user + entity.
+	 * No fallback on another key: a row of another user or another entity is never deleted.
 	 *
 	 * @param int $userId
 	 * @param int $rowid
@@ -746,18 +1057,6 @@ class SghrEmployee extends CommonObject
 			return -1;
 		}
 		if ($this->db->affected_rows($res) < 1) {
-			// Fallback 1: try without entity
-			$sql2 = "DELETE FROM ".MAIN_DB_PREFIX."sgpayroll_employee_jobpos";
-			$sql2 .= " WHERE rowid = ".(int)$rowid." AND fk_user = ".(int)$userId;
-			$res2 = $this->db->query($sql2);
-			if ($res2 && $this->db->affected_rows($res2) >= 1) return 1;
-
-			// Fallback 2: rowid only
-			$sql3 = "DELETE FROM ".MAIN_DB_PREFIX."sgpayroll_employee_jobpos";
-			$sql3 .= " WHERE rowid = ".(int)$rowid;
-			$res3 = $this->db->query($sql3);
-			if ($res3 && $this->db->affected_rows($res3) >= 1) return 1;
-
 			$this->error = 'No row deleted';
 			return -1;
 		}
@@ -787,7 +1086,9 @@ class SghrEmployee extends CommonObject
 		$sqlU  = "UPDATE ".MAIN_DB_PREFIX."user SET";
 		$sqlU .= " job = '".$this->db->escape($job)."'";
 		$sqlU .= ", salary = ".$salary;
+		// Same rule as the reads (u.entity IN getEntity('user')): never rewrite a user of another entity
 		$sqlU .= " WHERE rowid = ".(int)$userId;
+		$sqlU .= " AND entity IN (".getEntity('user').")";
 		if (!$this->db->query($sqlU)) {
 			$this->error = $this->db->lasterror();
 			$this->db->rollback();
@@ -814,6 +1115,7 @@ class SghrEmployee extends CommonObject
 
 	/**
 	 * Queue a change request for sensitive fields.
+	 * Only the fields of CHANGE_REQUEST_FIELDS (scalar values) are queued: any other key of $changes is ignored.
 	 * @param  array  $changes  Key-value pairs of proposed changes
 	 * @return int              1 on success, -1 on error
 	 */
@@ -821,15 +1123,18 @@ class SghrEmployee extends CommonObject
 	{
 		$currentPending = array();
 		if (!empty($this->pending_json)) {
-			$currentPending = json_decode($this->pending_json, true) ?: array();
+			$decoded = json_decode($this->pending_json, true);
+			if (is_array($decoded)) $currentPending = $decoded;
 		}
 		// Merge new changes into existing queue
-		foreach ($changes as $k => $v) {
+		foreach ((array) $changes as $k => $v) {
+			if (!in_array($k, self::CHANGE_REQUEST_FIELDS, true) || !is_scalar($v)) continue;
 			$currentPending[$k] = $v;
 		}
 		$this->pending_json = json_encode($currentPending);
-		
-		$sql = "UPDATE ".MAIN_DB_PREFIX."sgpayroll_employee SET pending_json = '".$this->db->escape($this->pending_json)."' WHERE rowid = ".(int)$this->id;
+
+		$sql = "UPDATE ".MAIN_DB_PREFIX."sgpayroll_employee SET pending_json = '".$this->db->escape($this->pending_json)."'";
+		$sql .= " WHERE rowid = ".(int)$this->id." AND entity = ".(int)$this->entity;
 		if (!$this->db->query($sql)) {
 			$this->error = $this->db->lasterror();
 			return -1;
@@ -838,33 +1143,41 @@ class SghrEmployee extends CommonObject
 	}
 
 	/**
-	 * Apply pending changes to the main record.
+	 * Apply pending changes to the main record and save it (core right rules of save() apply to the approver).
+	 * The whitelist is enforced here, whatever the stored payload contains: only the profile fields of
+	 * CHANGE_REQUEST_FIELDS are applied, scalar values only (entity, fk_user, id, pending_json ... are ignored).
 	 * @param  User  $user  Approving user
-	 * @return int          1 on success, -1 on error
+	 * @return int          1 on success, 0 when nothing was pending, -1 on error ($this->error set, $this->warnings filled)
 	 */
 	public function approveChangeRequest($user)
 	{
 		if (empty($this->pending_json)) return 0;
 		$changes = json_decode($this->pending_json, true);
-		if (empty($changes)) return 0;
+		if (!is_array($changes) || empty($changes)) return 0;
 
+		// Loaded profile + approved changes = a complete, reviewed profile for the core user rules of save()
+		$this->isCompleteProfile = true;
 		foreach ($changes as $k => $v) {
-			if (property_exists($this, $k)) {
-				$this->$k = $v;
-			}
+			if (!in_array($k, self::CHANGE_REQUEST_FIELDS, true) || !is_scalar($v)) continue;
+			$this->$k = $v;
 		}
 		$this->pending_json = null;
 		return ($this->save($user) > 0) ? 1 : -1;
 	}
 
 	/**
-	 * Clear the pending queue without applying changes.
+	 * Clear the pending queue without applying changes (row bounded by rowid + entity).
 	 * @return int  1 on success, -1 on error
 	 */
 	public function rejectChangeRequest()
 	{
 		$this->pending_json = null;
-		$sql = "UPDATE ".MAIN_DB_PREFIX."sgpayroll_employee SET pending_json = NULL WHERE rowid = ".(int)$this->id;
-		return $this->db->query($sql) ? 1 : -1;
+		$sql = "UPDATE ".MAIN_DB_PREFIX."sgpayroll_employee SET pending_json = NULL";
+		$sql .= " WHERE rowid = ".(int)$this->id." AND entity = ".(int)$this->entity;
+		if (!$this->db->query($sql)) {
+			$this->error = $this->db->lasterror();
+			return -1;
+		}
+		return 1;
 	}
 }

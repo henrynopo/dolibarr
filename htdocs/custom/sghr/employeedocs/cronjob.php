@@ -1,5 +1,5 @@
-<?php 
-// $res=0;
+<?php
+$res=0;
 if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main.inc.php"); // sghr subdir depth
 if (! $res && file_exists("../../../../main.inc.php")) $res=@include("../../../../main.inc.php"); // sghr sub-subdir depth
 if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../../../../main.inc.php"); // sghr deeper
@@ -10,11 +10,17 @@ if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../.
 // $intervention->checkInterventionsMails();
 // die();
 
+// Entry gate: only an administrator of an internal account may reach this legacy cron relay
+if (!isModEnabled('sghr') || empty($user->id) || $user->socid > 0 || empty($user->admin)) {
+	accessforbidden();
+}
+
 
 
 $res=0;
 if (! $res && file_exists("../conf/conf.php")) $res=@include("../conf/conf.php");       // For root directory
 if (! $res && file_exists("../../conf/conf.php")) $res=@include("../../conf/conf.php"); // For "custom"
+if (! $res) { die('Include of main fails'); }
 
 
 global $dolibarr_main_url_docsemployes_cronjob;

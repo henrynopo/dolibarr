@@ -4,9 +4,14 @@ if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main
 if (! $res && file_exists("../../../../main.inc.php")) $res=@include("../../../../main.inc.php"); // sghr sub-subdir depth
 if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../../../../main.inc.php"); // sghr deeper
 if (! $res && file_exists("../../main.inc.php")) $res=@include("../../main.inc.php");       // For root directory
-if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main.inc.php"); // For "custom" 
+if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main.inc.php"); // For "custom"
+if (! $res) { die('Include of main fails'); }
 
 
+
+// Entry gate: module enabled, internal user with the recruitment read right, before any data is read
+if (!isModEnabled('sghr') || empty($user->id) || $user->socid > 0) accessforbidden();
+if (!$user->admin && !$user->hasRight('sghr', 'rec', 'read')) accessforbidden();
 
 dol_include_once('/sghr/recruitment/class/CandidateStage.class.php');
 dol_include_once('/sghr/recruitment/class/Candidate.class.php');
@@ -19,6 +24,7 @@ require_once DOL_DOCUMENT_ROOT.'/contact/class/contact.class.php';
 
 
 $langs->load('recruitment@sghr');
+$langs->load('sghr@sghr');
 
 $modname = $langs->trans("Candidate");
 // print_r(picto_from_langcode($langs->defaultlang));die();
@@ -33,23 +39,32 @@ $form         = new Form($db);
 
 
 $var                = true;
-$sortfield          = ($_GET['sortfield']) ? $_GET['sortfield'] : "rowid";
-$sortorder          = ($_GET['sortorder']) ? $_GET['sortorder'] : "DESC";
-$id                 = (int) $_GET['id'];
-$action             = $_GET['action'];
+// Sort field allow-listed against the real columns of the Candidate table
+$candidate_sortfields = array('rowid', 'nom', 'prenom', 'email', 'tel', 'mobile', 'etape', 'employe', 'refuse', 'date_depot');
+$sortfield          = GETPOST('sortfield', 'aZ09');
+$sortfield          = in_array($sortfield, $candidate_sortfields, true) ? $sortfield : "rowid";
+$sortorder          = preg_match('/^(asc|desc)$/i', GETPOST('sortorder', 'aZ09')) ? strtoupper(GETPOST('sortorder', 'aZ09')) : "DESC";
+$id                 = GETPOST('id', 'int');
+$action             = GETPOST('action', 'aZ09');    // only compared with 'add' below
 
 
-if (!$user->rights->sghr->rec->read) {
-	accessforbidden();
+// (rights are checked by the entry gate at the top of this page)
+
+
+$id = (int) GETPOST('poste', 'int');
+// The job position must exist in the current entity (fetch() is entity-filtered), before any list is built
+if ($id > 0 && $poste->fetch($id) <= 0) {
+	$langs->load('errors');
+	print $langs->trans('ErrorRecordNotFound');
+	exit;
 }
-
-
-$id = GETPOST('poste');
 // echo $filter;
+$filter = '';
+$id_recrutement = 0;
 
 $limit  = $conf->liste_limit+1;
 $page   = GETPOST("page",'int');
-$page = is_numeric($page) ? $page : 0;
+$page = is_numeric($page) ? (int) $page : 0;
 $page = $page == -1 ? 0 : $page;
 $offset = $limit * $page;
 $pageprev = $page - 1;
@@ -58,17 +73,62 @@ $pagenext = $page + 1;
 $nbrtotal = $candidature->fetchAll($sortorder, $sortfield, $limit, $offset, 'AND poste ='.$id);
 $nbrtotalnofiltr = $candidature_2->fetchAll();
 
+// Batch load everything the list needs BEFORE the loop (no fetch() inside a loop):
+// the job position (shared by every row of this list), the recruitment stages and the employees (Dolibarr users)
+$stage_ids = array();
+$employe_ids = array();
+foreach ($candidature->rows as $item) {
+	if ((int) $item->etape > 0) $stage_ids[(int) $item->etape] = (int) $item->etape;
+	if ((int) $item->employe > 0) $employe_ids[(int) $item->employe] = (int) $item->employe;
+}
+$stages = array();
+if (!empty($stage_ids) && $etape->fetchAll('', '', 0, 0, ' AND rowid IN ('.implode(',', $stage_ids).')') > 0) {
+	foreach ($etape->rows as $line) $stages[(int) $line->rowid] = $line->label;
+}
+$employes = array();
+if (!empty($employe_ids)) {
+	$sqlu = "SELECT u.rowid, u.lastname, u.firstname, u.admin, u.fk_soc, u.login, u.office_phone, u.user_mobile, u.email, u.gender, u.employee, u.photo, u.job, u.statut, u.entity";
+	$sqlu .= " FROM ".MAIN_DB_PREFIX."user u WHERE u.rowid IN (".implode(',', $employe_ids).") AND u.entity IN (".getEntity('user').")";
+	$resqlu = $db->query($sqlu);
+	if ($resqlu) {
+		while ($obju = $db->fetch_object($resqlu)) {
+			// Fill a User object from the list query (same field set as core user/list.php), enough for getNomUrl()
+			$tmp = new User($db);
+			$tmp->id = $obju->rowid;
+			$tmp->admin = $obju->admin;
+			$tmp->login = $obju->login;
+			$tmp->statut = (int) $obju->statut;
+			$tmp->status = (int) $obju->statut;
+			$tmp->office_phone = $obju->office_phone;
+			$tmp->user_mobile = $obju->user_mobile;
+			$tmp->job = $obju->job;
+			$tmp->email = $obju->email;
+			$tmp->gender = $obju->gender;
+			$tmp->socid = $obju->fk_soc;
+			$tmp->firstname = $obju->firstname;
+			$tmp->lastname = $obju->lastname;
+			$tmp->employee = $obju->employee;
+			$tmp->photo = $obju->photo;
+			$tmp->entity = $obju->entity;
+			$employes[(int) $obju->rowid] = $tmp;
+		}
+		$db->free($resqlu);
+	} else {
+		dol_print_error($db);
+	}
+}
+
 $morejs  = array();
 llxHeader(array(), $modname,'','','','',$morejs,0,0);
 
-print_barre_liste($modname, $page, $_SERVER["PHP_SELF"], "&poste=$id", $sortfield, $sortorder, "", $nbrtotal, $nbrtotalnofiltr);
+print_barre_liste($modname, $page, 'employe.php', "&poste=".$id, $sortfield, $sortorder, "", $nbrtotal, $nbrtotalnofiltr);
 
 // print_fiche_titre($modname);
 
 
 $head = menu_poste($id);
 if($action != 'add'){
-    dol_fiche_head(
+    print dol_get_fiche_head(
         $head,
         'employes',
         '', 
@@ -81,12 +141,12 @@ if($action != 'add'){
 // $employe->fetch($candidature->employe);
 // print_r($employe);die();
 
-print '<form method="get" action="'.$_SERVER["PHP_SELF"].'">'."\n";
-print '<input name="pagem" type="hidden" value="'.$page.'">';
-print '<input name="offsetm" type="hidden" value="'.$offset.'">';
-print '<input name="limitm" type="hidden" value="'.$limit.'">';
-print '<input name="filterm" type="hidden" value="'.$filter.'">';
-print '<input name="id_cv" type="hidden" value="'.$id_recrutement.'">';
+print '<form method="get" action="employe.php">'."\n";
+print '<input name="pagem" type="hidden" value="'.(int) $page.'">';
+print '<input name="offsetm" type="hidden" value="'.(int) $offset.'">';
+print '<input name="limitm" type="hidden" value="'.(int) $limit.'">';
+print '<input name="filterm" type="hidden" value="'.dol_escape_htmltag($filter).'">';
+print '<input name="id_cv" type="hidden" value="'.(int) $id_recrutement.'">';
 
 print '<table id="table-1" class="noborder" style="width: 100%;" >';
 print '<thead>';
@@ -116,26 +176,26 @@ print '</thead><tbody>';
 
             print '<tr '.$bc[$var].' >';
                 print '<td align="left" style="">';
-                print '<a href="'.dol_buildpath('/sghr/recruitment/candidates/card.php?id='.$item->rowid,2).'" >';
-                print $item->prenom.' '.$item->nom;
+                print '<a href="'.dol_buildpath('/sghr/recruitment/candidates/card.php?id='.(int) $item->rowid,2).'" >';
+                print dol_escape_htmltag($item->prenom.' '.$item->nom);
                 print '</a>';
                 print '</td>';
                 // print '<td align="left" style="">'.$item->nom.'</td>';
                 // $user->fetch($item->color);
-                print '<td align="left" style="">'.$item->email.'</td>';
-                print '<td align="left" style="">'.$item->tel.'</td>';
-                print '<td align="left" style="">'.$item->mobile.'</td>';
-                $poste->fetch($item->poste);
-                print '<td align="left" style="">'.$poste->label.'</td>';
-                $employe->fetch($item->employe);
+                print '<td align="left" style="">'.dol_escape_htmltag($item->email).'</td>';
+                print '<td align="left" style="">'.dol_escape_htmltag($item->tel).'</td>';
+                print '<td align="left" style="">'.dol_escape_htmltag($item->mobile).'</td>';
+                print '<td align="left" style="">'.dol_escape_htmltag($poste->label).'</td>';
                 // print '<td align="left">'.$employe->lastname.' '.$employe->firstname.'</td>';
-                print '<td align="left">'.$employe->getNomUrl(1).'</td>';
-                $etape->fetch($item->etape);
+                $item_employe = isset($employes[(int) $item->employe]) ? $employes[(int) $item->employe] : $employe;
+                print '<td align="left">'.$item_employe->getNomUrl(1).'</td>';
                 print '<td align="left">';
                     if($item->refuse == 1){
                         print 'Refusé';
-                    }else
-                        print $langs->trans($etape->label);
+                    }else{
+                        $stage_label = isset($stages[(int) $item->etape]) ? $stages[(int) $item->etape] : '';
+                        print dol_escape_htmltag($langs->trans((string) $stage_label));
+                    }
                 print '</td>';
 
             print '</tr>';
@@ -147,12 +207,13 @@ print '</thead><tbody>';
 print '</tbody></table></form>';
 
 function field($titre,$champ){
-    global $langs;
-    print '<th class="" style="padding:5px; 0 5px 5px; text-align:center;">'.$langs->trans($titre).'<br>';
-        print '<a href="?sortfield='.$champ.'&amp;sortorder=desc">';
+    // The job-position filter ($id) must survive a click on a sort link
+    global $langs, $id;
+    print '<th class="" style="padding:5px; 0 5px 5px; text-align:center;">'.dol_escape_htmltag($langs->trans($titre)).'<br>';
+        print '<a href="?poste='.(int) $id.'&amp;sortfield='.$champ.'&amp;sortorder=desc">';
         print '<span class="nowrap"><img src="'.dol_buildpath('/sghr/recruitment/img/1uparrow.png',2).'" alt="" title="Z-A" class="imgup" border="0"></span>';
         print '</a>';
-        print '<a href="?sortfield='.$champ.'&amp;sortorder=asc">';
+        print '<a href="?poste='.(int) $id.'&amp;sortfield='.$champ.'&amp;sortorder=asc">';
         print '<span class="nowrap"><img src="'.dol_buildpath('/sghr/recruitment/img/1downarrow.png',2).'" alt="" title="A-Z" class="imgup" border="0"></span>';
         print '</a>';
     print '</th>';
@@ -184,22 +245,6 @@ function field($titre,$champ){
         		$('.list').hide();
         	}
         });
-        $('#delete').click(function(){
-            $id=$('#delete').data('id');
-            // console.log($id);
-            $.ajax({
-                data:{'id_candidature':$id,},
-                url:"<?php echo dol_buildpath('/sghr/recruitment/candidates/info_contact.php?action_=delete_user',2) ?>",
-                type:'POST',
-                success:function($data){
-                    if($data == 'Ok'){
-                        window.location.href="<?php echo dol_buildpath('/sghr/recruitment/candidates/card.php?id='.$id,2) ;?>";
-                    }
-
-                }
-            });
-        });
-
 
 	});
 </script>

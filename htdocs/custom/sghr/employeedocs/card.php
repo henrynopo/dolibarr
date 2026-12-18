@@ -1,11 +1,16 @@
 <?php 
 
+// Requests for a file of the card (picture shown inline, download) are read only: they do not renew
+// the CSRF token, so they can not invalidate the token carried by the forms of the page showing them.
+if (isset($_GET['download']) || isset($_GET['viewimage'])) define('NOTOKENRENEWAL', 1);
+
 $res=0;
 if (! $res && file_exists("../../../main.inc.php")) $res=@include("../../../main.inc.php"); // sghr subdir depth
 if (! $res && file_exists("../../../../main.inc.php")) $res=@include("../../../../main.inc.php"); // sghr sub-subdir depth
 if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../../../../main.inc.php"); // sghr deeper
 if (! $res && file_exists("../main.inc.php")) $res=@include("../main.inc.php");       // For root directory
 if (! $res && file_exists("../../main.inc.php")) $res=@include("../../main.inc.php"); // For "custom" 
+if (! $res) { die('Include of main fails'); }
 
 require_once DOL_DOCUMENT_ROOT.'/core/lib/images.lib.php';
 require_once DOL_DOCUMENT_ROOT.'/core/lib/files.lib.php';
@@ -16,8 +21,11 @@ require_once DOL_DOCUMENT_ROOT.'/core/class/html.formfile.class.php';
 dol_include_once('/sghr/employeedocs/class/EmployeeDocs.class.php');
 dol_include_once('/core/class/html.form.class.php');
 dol_include_once('/sghr/employeedocs/class/type_document.class.php');
+dol_include_once('/sghr/lib/sghr.lib.php');
 
 $langs->load('employeedocs@sghr');
+$langs->load('sghr@sghr');   // InvalidToken
+$langs->load('errors');
 
 $modname = $langs->trans("docsemployes");
 
@@ -31,27 +39,79 @@ $user22 = new User($db);
 // Get parameters
 $request_method = $_SERVER['REQUEST_METHOD'];
 $action         = GETPOST('action', 'alpha');
-$page           = GETPOST('page');
-$id             = (int) ( (!empty($_GET['id'])) ? $_GET['id'] : GETPOST('id') ) ;
+$page           = GETPOST('page', 'int');
+$id             = GETPOST('id', 'int');
+
+// Entry gate: module enabled, authenticated internal user, sghr documents read right
+if (!isModEnabled('sghr') || empty($user->id) || $user->socid > 0) {
+    accessforbidden();
+}
+$docs_read   = ($user->admin || $user->hasRight('sghr', 'docs', 'read'));
+$docs_write  = ($user->admin || $user->hasRight('sghr', 'docs', 'write'));
+$docs_delete = ($user->admin || $user->hasRight('sghr', 'docs', 'delete'));
+if (!$docs_read) {
+    accessforbidden();
+}
+// Right of each action: add/edit/upload need docs->write, every deletion needs docs->delete
+if (in_array($action, array("add", "edit", "create", "update"), true) && !$docs_write) {
+    accessforbidden();
+}
+if (in_array($action, array("delete", "deleteall", "confirm_delete", "confirm_delete_all"), true) && !$docs_delete) {
+    accessforbidden();
+}
 
 
-if(!empty($id)){
-    $object = new EmployeeDocs($db);
-    $object->fetch($id);
-    if (!($object->rowid > 0))
+if ($id > 0) {
+    $result = $object->fetch($id);   // limited to the current entity
+    if ($result <= 0)
     {
         $langs->load("errors");
+        http_response_code(404);
         print($langs->trans('ErrorRecordNotFound'));
         exit;
     }
+}
+
+// A payslip / an IR8A filed by hand in this vault is payroll data (see employeedocs/index.php): opening
+// the card and its files needs the payroll view scope over the employee of the record, changing or
+// deleting it the payroll edit scope. The document rights alone never cover it.
+if ($id > 0) {
+    $cardTypeName = EmployeeDocs::fetchTypeName($object->fk_type_document);
+    // The stored file names are not recorded in the base: they are read in the two directories of the record
+    $cardFileNames = EmployeeDocs::storedFileNames($id, sghr_legacy_data_dir('docsemployes', (int) $conf->entity));
+    if (sghr_is_legacy_payroll_document($object->number, $cardTypeName, implode(',', $cardFileNames))) {
+        $cardChangesRecord = in_array($action, array('add', 'edit', 'create', 'update', 'delete', 'deleteall', 'confirm_delete', 'confirm_delete_all'), true);
+        $cardPayrollAllowed = sghr_can_access_legacy_payroll_document($db, $user, (int) $object->fk_user, $cardChangesRecord ? 'edit' : 'view');
+        if (!$cardPayrollAllowed) accessforbidden();
+    }
+}
+
+// Picture shown inline or file downloaded from the card: read only, limited to the directory of this record
+if ($id > 0 && (GETPOSTISSET('download') || GETPOSTISSET('viewimage'))) {
+    $filesubdir = (GETPOST('type', 'alpha') === 'pictures') ? 'pictures' : 'files';
+    $filename = GETPOSTISSET('viewimage') ? GETPOST('viewimage', 'alpha') : GETPOST('download', 'alpha');
+    $served = EmployeeDocs::outputStoredFile($id, sghr_legacy_data_dir('docsemployes', (int) $conf->entity), $filesubdir, $filename, GETPOSTISSET('viewimage'));
+    if (!$served) {
+        http_response_code(404);
+        print $langs->trans('ErrorRecordNotFound');
+    }
+    exit;
 } 
 
+
+// Every state change is a POST carrying a valid CSRF token: anything else is ignored (message shown on the card)
+if (in_array($action, array('create', 'update', 'deleteall', 'confirm_delete', 'confirm_delete_all'), true) && $request_method === 'POST') {
+    if (!verifyToken(GETPOST('token', 'aZ09'))) {
+        setEventMessages($langs->trans('InvalidToken'), null, 'errors');
+        // back to the page the form came from, so the message is shown with the form (an empty action shows the card)
+        $action = (($action == 'create' || $id <= 0) ? 'add' : (($action == 'update') ? 'edit' : ''));
+    }
+}
 
 include_once(DOL_DOCUMENT_ROOT.'/core/class/hookmanager.class.php');
 $hookmanager=new HookManager($db);
 $hookmanager->initHooks(array('employeedocscard'));
 
-$object->fetch($id);
 $parameters=array();
 $reshook=$hookmanager->executeHooks('doActions',$parameters,$object,$action); // See description below
 
@@ -60,29 +120,12 @@ if ($reshook < 0) setEventMessages($hookmanager->error, $hookmanager->errors, 'e
 
 
 
-$error  = false;
-if (!$user->rights->sghr->docs->read) {
-    accessforbidden();
+// Record of the card for the action handlers and views (already limited to the current entity), null if unknown
+$item = null;
+if ($id > 0) {
+    $employeeDocs->fetchAll('rowid', 'rowid', 0, 0, ' AND rowid = '.(int) $id);
+    if (is_array($employeeDocs->rows) && count($employeeDocs->rows)) $item = $employeeDocs->rows[0];
 }
-
-if(in_array($action, ["add","edit"])) {
-    if (!$user->rights->sghr->docs->write) {
-      accessforbidden();
-    }
-}
-if($action == "delete") {
-    if (!$user->rights->sghr->docs->delete) {
-      accessforbidden();
-    }
-}
-
-if($id ){
-    $employeeDocs->fetch($id);
-    if ($user->id != $employeeDocs->fk_user && empty($user->rights->sghr->docs->write)) {
-        accessforbidden();
-    }
-}
-$hookmanager->initHooks(array('employeedocscard'));
 
 // ------------------------------------------------------------------------- Actions "Create/Update/Delete"
 if ($action == 'create' && $request_method === 'POST') {
@@ -94,13 +137,19 @@ if ($action == 'update' && $request_method === 'POST') {
 }
 
 // If delete of request
-if ($action == 'confirm_delete' && GETPOST('confirm') == 'yes' ) {
+if ($action == 'confirm_delete' && $request_method === 'POST' && GETPOST('confirm') == 'yes' ) {
     require_once 'z-actions/show.php';
 }
 
 // If delete of request
-if ($action == 'confirm_delete_all' && GETPOST('confirm') == 'yes' ) {
+if ($action == 'confirm_delete_all' && $request_method === 'POST' && GETPOST('confirm') == 'yes' ) {
     require_once 'z-actions/show.php';
+}
+
+// Answer "No" to a deletion confirmation: back to the card
+if (in_array($action, array('confirm_delete', 'confirm_delete_all'), true) && $request_method === 'POST' && GETPOST('confirm', 'alpha') !== 'yes') {
+    header('Location: ./card.php?id='.(int) $id.'&page='.(int) $page);
+    exit;
 }
 
 /* ------------------------ View ------------------------------ */
@@ -111,7 +160,7 @@ llxHeader(array(), $modname,'','','','',$morejs,0,0);
 
 
 
-print_fiche_titre($modname);
+print load_fiche_titre($modname);
 
 ?>
 
@@ -183,8 +232,8 @@ print_fiche_titre($modname);
             var id = $(this).val();
             $.ajax({
                 data:{'id_user':id},
-                url:"<?php echo dol_buildpath('/sghr/employeedocs/get_info.php',2) ?>",
-                type:'POST',
+                url:<?php echo json_encode(dol_buildpath('/sghr/employeedocs/get_info.php', 2), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>,
+                type:'GET',
                 success:function($data){
                     $('.destinataire').find('input').val($data);
                 }

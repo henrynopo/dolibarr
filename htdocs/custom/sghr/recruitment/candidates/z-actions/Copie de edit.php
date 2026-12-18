@@ -1,4 +1,5 @@
 <?php
+if (!isset($GLOBALS['db']) || !is_object($GLOBALS['db'])) die('Forbidden');
 
 if ($action == 'update' && $request_method === 'POST') {
 

@@ -1,6 +1,7 @@
-<?php 
-require_once DOL_DOCUMENT_ROOT . '/core/class/commonobject.class.php'; 
+<?php
+require_once DOL_DOCUMENT_ROOT . '/core/class/commonobject.class.php';
 
+dol_include_once('/sghr/recruitment/lib/recrutement.lib.php');
 dol_include_once('/sghr/recruitment/class/Tag.class.php');
 dol_include_once('/sghr/recruitment/class/Source.class.php');
 dol_include_once('/sghr/recruitment/class/CandidateStage.class.php');
@@ -41,17 +42,30 @@ class Candidate extends Commonobject{
 		return 1;
     }
 
-	public function create($echo_sql=0,$insert)
+	public function create($echo_sql = 0, $insert = null)
 	{
 
 		$sql  = "INSERT INTO " . MAIN_DB_PREFIX .get_class($this)." ( ";
 
+		if (!is_array($insert)) {
+			$this->errors[] = 'No data to insert';
+			return 0;
+		}
+		$sql_column = $sql_value = '';
 		foreach ($insert as $column => $value) {
-			$alias = (is_numeric($value)) ? "" : "'";
-			if($value != ""){
-				$sql_column .= " , `".$column."`";
-				$sql_value .= " , ".$alias.$value.$alias;
+			// Column names are validated and values escaped here: callers only pass request values, never SQL
+			if (!preg_match('/^[A-Za-z0-9_]+$/', (string) $column)) {
+				$this->errors[] = 'Invalid column name '.$column;
+				continue;
 			}
+			if($value != "" && $value !== null){
+				$sql_column .= " , `".$column."`";
+				$sql_value .= " , ".recrutement_sql_value($value);
+			}
+		}
+		if ($sql_column === '') {
+			$this->errors[] = 'No valid column to insert';
+			return 0;
 		}
 
 		$sql .= substr($sql_column, 2)." ) VALUES ( ".substr($sql_value, 2)." )";
@@ -67,27 +81,35 @@ class Candidate extends Commonobject{
 			return 0;
 		} 
 		// return $this->db->db->insert_id;
-		return $this->db->last_insert_id(MAIN_DB_PREFIX.$table_element);
+		// The table of this class is the class name (see the INSERT above): the same name must be given to last_insert_id().
+		return $this->db->last_insert_id(MAIN_DB_PREFIX.get_class($this));
 	}
 
 	public function update($id, array $data,$echo_sql=0)
 	{
+		global $conf;
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
+		$id = (int) $id;
 		if (!$id || $id <= 0)
 			return false;
 
         $sql = "UPDATE " . MAIN_DB_PREFIX .get_class($this). " SET ";
 
+        $set = '';
         if (count($data) && is_array($data))
             foreach ($data as $key => $val) {
-                $val = is_numeric($val) ? $val : "'". $val ."'";
-                $val = ($val == '') ? 'NULL' : $val;
-                $sql .= "`". $key. "` = ". $val .",";
+				if (!preg_match('/^[A-Za-z0-9_]+$/', (string) $key)) {
+					$this->errors[] = 'Invalid column name '.$key;
+					continue;
+				}
+                $set .= "`". $key. "` = ".recrutement_sql_value($val).",";
             }
-
-        $sql  = substr($sql, 0, -1);
+        if ($set === '') return false;
+        $sql .= substr($set, 0, -1);
         $sql .= " WHERE rowid = " . $id;
+		// Same entity predicate as fetch(): a record of another entity can neither be read nor written.
+		$sql .= " AND entity = ".(int) $conf->entity;
         // die($sql);
         $resql = $this->db->query($sql);
         // die($this->db->lasterror());
@@ -95,18 +117,20 @@ class Candidate extends Commonobject{
 		if (!$resql) {
 			$this->db->rollback();
 			$this->errors[] = 'Error '.get_class($this).' : '. $this->db->lasterror();
-			print_r($this->errors);die();
-			
+			dol_syslog(__METHOD__.' '.join(',', $this->errors), LOG_ERR);
+
 			return -1;
-		} 
+		}
 		return 1;
 	}
 
 	public function delete($echo_sql=0)
 	{
+		global $conf;
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
-		$sql 	= 'DELETE FROM ' . MAIN_DB_PREFIX .get_class($this).' WHERE rowid = ' . $this->rowid;
+		$sql 	= 'DELETE FROM ' . MAIN_DB_PREFIX .get_class($this).' WHERE rowid = ' . (int) $this->rowid;
+		$sql .= ' AND entity = '.(int) $conf->entity;    // same entity predicate as fetch()
 		$resql 	= $this->db->query($sql);
 		
 		if (!$resql) {
@@ -126,7 +150,7 @@ class Candidate extends Commonobject{
 
 		$sql = "SELECT * FROM ";
 		$sql .= MAIN_DB_PREFIX .get_class($this);
-		$sql .= ' WHERE entity='.$conf->entity;
+		$sql .= ' WHERE entity='.(int) $conf->entity;
 
 		if (!empty($filter)) {
 			$sql .= " ".$filter;
@@ -138,9 +162,9 @@ class Candidate extends Commonobject{
 
 		if (!empty($limit)) {
 			if($offset==1)
-				$sql .= " limit ".$limit;
+				$sql .= " limit ".(int) $limit;
 			else
-				$sql .= " limit ".$offset.",".$limit;				
+				$sql .= " limit ".(int) $offset.",".(int) $limit;
 		}
 		// echo $sql."<br>";
 		$this->rows = array();
@@ -169,7 +193,7 @@ class Candidate extends Commonobject{
 				$line->poste         	 =  $obj->poste;
 				$line->Department 	 	 =  $obj->Department;
 				$line->responsable 	 	 =  $obj->responsable;
-				$line->salaire_propose 	 =  $obj->salire_propose;
+				$line->salaire_propose 	 =  $obj->salaire_propose;
 				$line->salaire_demande 	 =  $obj->salaire_demande;
 				$line->date_disponible 	 =  $obj->date_disponible;
 				$line->date_depot 	     =  $obj->date_depot;
@@ -199,12 +223,13 @@ class Candidate extends Commonobject{
 		global $conf;
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
+		$id = (int) $id;
 		$sql = 'SELECT * FROM ' . MAIN_DB_PREFIX .get_class($this). ' WHERE rowid = ' . $id;
-		$sql .= ' AND entity='.$conf->entity;
+		$sql .= ' AND entity='.(int) $conf->entity;
 		$resql = $this->db->query($sql);
 		if ($resql) {
 			$numrows = $this->db->num_rows($resql);
-			
+
 			if ($numrows) {
 				$obj 			  	  	 = $this->db->fetch_object($resql);
                 $this->id         	  	 = $obj->rowid;
@@ -257,12 +282,15 @@ class Candidate extends Commonobject{
 	    $moreforfilter = '';
 	    $nodatarole = '';
 	    $id = (!empty($id)) ? $id : $name;
+	    // $val / $opt are column lists: only plain column names are accepted
+	    $val = preg_replace('/[^a-zA-Z0-9_]/', '', $val);
+	    $opt = preg_replace('/[^a-zA-Z0-9_, ]/', '', $opt);
 
-	    $moreforfilter.='<select width="100%" '.$attr.' class="flat" id="select_'.$id.'" name="'.$name.'">';
+	    $moreforfilter.='<select width="100%" '.dol_escape_htmltag($attr).' class="flat" id="select_'.dol_escape_htmltag($id).'" name="'.dol_escape_htmltag($name).'">';
 	    if ($showempty) $moreforfilter.='<option value="0">&nbsp;</option>';
 
     	$sql = "SELECT ".$val.",".$opt." FROM ".MAIN_DB_PREFIX.get_class($this);
-		$sql .= ' WHERE entity='.$conf->entity;
+		$sql .= ' WHERE entity='.(int) $conf->entity;
 
 		//echo $sql."<br>";
     	$resql = $this->db->query($sql);
@@ -271,15 +299,15 @@ class Candidate extends Commonobject{
 			$num = $this->db->num_rows($resql);
 
 			while ($obj = $this->db->fetch_object($resql)) {
-				$moreforfilter.='<option value="'.$obj->$val.'"';
-	            if ($obj->$val == $selected) $moreforfilter.=' selected';
-	            $moreforfilter.='>'.$obj->nom.' '.$obj->prenom.'</option>';
+				$moreforfilter.='<option value="'.(int) $obj->rowid.'"';
+	            if ($obj->rowid == $selected) $moreforfilter.=' selected';
+	            $moreforfilter.='>'.dol_escape_htmltag($obj->nom).' '.dol_escape_htmltag($obj->prenom).'</option>';
 			}
 			$this->db->free($resql);
 		}
 
 	    $moreforfilter.='</select>';
-	    $moreforfilter.='<style>#s2id_select_'.$name.'{ width: 100% !important;}</style>';
+	    $moreforfilter.='<style>#s2id_select_'.dol_escape_htmltag($name).'{ width: 100% !important;}</style>';
 	    return $moreforfilter;
 	}
 
@@ -307,17 +335,18 @@ class Candidate extends Commonobject{
         $res = '';
         if($this->nom) $res .= $this->nom;
         if($this->prenom) $res .= ' '.$this->prenom;
+        $res = dol_escape_htmltag($res);
         if(!empty($res)){
         	$ref=$res;
         }else
-        	$ref=$this->rowid;
+        	$ref=(int) $this->rowid;
         if ($ref) {
             $linkstart = '<a href="'.$url.'"';
             $linkstart.=$linkclose.'>';
             $linkend='</a>';
 
             $result .= $linkstart;
-            if ($withpicto) 
+            if ($withpicto)
                 $result.= '<img height="16" src="'.DOL_URL_ROOT.'/JobPosition/img/object_postes.png" >&nbsp;';
             if ($withpicto != 2) $result.= $ref;
         }
@@ -331,7 +360,7 @@ class Candidate extends Commonobject{
     	global $conf;
         $tot = 0;
         $sql = "SELECT COUNT(rowid) as tot FROM ".MAIN_DB_PREFIX.get_class($this);
-		$sql .= ' WHERE entity='.$conf->entity;
+		$sql .= ' WHERE entity='.(int) $conf->entity;
 
         $resql = $this->db->query($sql);
 
@@ -359,8 +388,10 @@ class Candidate extends Commonobject{
     public function getYears($debut="debut")
     {
     	global $conf;
+    	$debut = preg_replace('/[^a-z0-9_]/', '', $debut);
+    	if (!preg_match('/^[a-z0-9_]+$/', $debut)) $debut = 'debut';
         $sql = 'SELECT YEAR('.$debut.') as years FROM ' . MAIN_DB_PREFIX.get_class($this);
-		$sql .= ' WHERE entity='.$conf->entity;
+		$sql .= ' WHERE entity='.(int) $conf->entity;
 
         $resql = $this->db->query($sql);
         $years = array();
@@ -378,8 +409,9 @@ class Candidate extends Commonobject{
     public function getmonth($year)
     {
     	global $conf;
+        $year = (int) $year;
         $sql = 'SELECT MONTH(debut) as years FROM ' . MAIN_DB_PREFIX.get_class($this).' WHERE YEAR(debut) = '.$year;
-		$sql .= ' AND entity='.$conf->entity;
+		$sql .= ' AND entity='.(int) $conf->entity;
 
         $resql  = $this->db->query($sql);
         $years = array();
@@ -400,28 +432,28 @@ class Candidate extends Commonobject{
 	    $moreforfilter = '';
 	    $nodatarole = '';
 	    $id = (!empty($id)) ? $id : $name;
-	    
-	    $objet = "label";
-	    $moreforfilter.='<select class="flat" id="'.$id.'" name="'.$name.'" '.$nodatarole.'>';
+	    $val = ($val === 'rowid') ? 'rowid' : preg_replace('/[^a-zA-Z0-9_]/', '', $val);
+
+	    $moreforfilter.='<select class="flat" id="'.dol_escape_htmltag($id).'" name="'.dol_escape_htmltag($name).'" '.$nodatarole.'>';
 	    if ($showempty) $moreforfilter.='<option value="0">&nbsp;</option>';
 
     	$sql= "SELECT * FROM ".MAIN_DB_PREFIX."user";
-    	$sql .= ' WHERE entity = '.$conf->entity.' OR entity=0 OR entity IS NULL';
+    	$sql .= ' WHERE entity IN ('.getEntity('user').')';
 
     	$resql = $this->db->query($sql);
 		if ($resql) {
 			$num = $this->db->num_rows($resql);
-			
+
 			while ($obj = $this->db->fetch_object($resql)) {
-				$moreforfilter.='<option value="'.$obj->$val.'" data-ref="'.$obj->$opt.'"';
+				$moreforfilter.='<option value="'.(int) $obj->$val.'"';
 	            if ($obj->$val == $selected) $moreforfilter.=' selected';
-	            $moreforfilter.='>'.$obj->lastname.' '.$obj->firstname.'</option>';
+	            $moreforfilter.='>'.dol_escape_htmltag($obj->lastname).' '.dol_escape_htmltag($obj->firstname).'</option>';
 			}
 			$this->db->free($resql);
 		}
 
 	    $moreforfilter.='</select>';
-	    $moreforfilter.='<style>#s2id_select_'.$name.'{ width: 100% !important;}</style>';
+	    $moreforfilter.='<style>#s2id_select_'.dol_escape_htmltag($name).'{ width: 100% !important;}</style>';
 	    return $moreforfilter;
 	}
 
@@ -436,17 +468,17 @@ class Candidate extends Commonobject{
 		// $select.='<select class="flat" id="'.$id.'" name="'.$name.'" >';
 	    $select.='<option value="0">&nbsp;</option>';
     	$sql = "SELECT rowid ,ref,entity,label FROM ".MAIN_DB_PREFIX."product WHERE fk_product_type = 0";
-    	$sql .= ' WHERE entity = '.$conf->entity;
+    	$sql .= ' AND entity IN ('.getEntity('product').')';
 
 		//echo $sql."<br>";
     	$resql = $this->db->query($sql);
-    	$select.='<option value="0"></option>'; 
+    	$select.='<option value="0"></option>';
 		if ($resql) {
 			$num = $this->db->num_rows($resql);
 			while ($obj = $this->db->fetch_object($resql)) {
-				$select.='<option value="'.$obj->rowid.'"';
+				$select.='<option value="'.(int) $obj->rowid.'"';
 	            if ($obj->rowid == $selected) $select.='selected';
-	            $select.='>'.$obj->label.'</option>';
+	            $select.='>'.dol_escape_htmltag($obj->label).'</option>';
 			}
 			$this->db->free($resql);
 		}
@@ -486,17 +518,17 @@ class Candidate extends Commonobject{
 
 		$JobPosition = $this->fetchAll();
 		$nb=count($this->rows);
-		$select = '<select class="flat" id="select_'.$id.'" name="'.$name.'" >';
+		$select = '<select class="flat" id="select_'.dol_escape_htmltag($id).'" name="'.dol_escape_htmltag($name).'" >';
 	    	$select.='<option value="0">&nbsp;</option>';
-			for ($i=0; $i < $nb; $i++) { 
+			for ($i=0; $i < $nb; $i++) {
 				$item=$this->rows[$i];
-				$select.='<option value="'.$item->rowid.'"';
+				$select.='<option value="'.(int) $item->rowid.'"';
 	            if ($item->rowid == $selected) $select.='selected';
-	            $select.='>'.$item->ref.'</option>';
+	            $select.='>'.dol_escape_htmltag($item->ref).'</option>';
 			}
-    	
+
 		$select.='</select>';
-		$select.='<script>$(function(){$("#select_'.$id.'").select2()})</script>';
+		$select.='<script>$(function(){$("#select_'.dol_escape_htmltag($id).'").select2()})</script>';
 	    return $select;
 	}
 	public function select_etiquette($value='',$name='etiquette')
@@ -508,17 +540,17 @@ class Candidate extends Commonobject{
 		$nb=count($etiquette->rows);
 		if($value)
 			$arr=explode(",", $value);
-		$select = '<select class="flat" id="select_etiquette" name="'.$name.'" multiple >';
+		$select = '<select class="flat" id="select_etiquette" name="'.dol_escape_htmltag($name).'" multiple >';
 		// $select = '<select class="flat" id="select_etiquette" name="'.$name.'" multiple onchange="get_etiquette(this)" >';
 	    	$select.='<option value="0">&nbsp;</option>';
-			for ($i=0; $i < $nb; $i++) { 
+			for ($i=0; $i < $nb; $i++) {
 				$item=$etiquette->rows[$i];
-				$select.='<option value="'.$item->rowid.'"';
+				$select.='<option value="'.(int) $item->rowid.'"';
 				if($value){
 					// $arr=json_decode($value);
 	            	if (count($arr)>0 && in_array($item->rowid, $arr)) $select.='selected';
 				}
-	            $select.=' data-color="'.$item->color.'"  data-name="'.$item->label.'">'.$item->label.'</option>';
+	            $select.=' data-color="'.dol_escape_htmltag($item->color).'"  data-name="'.dol_escape_htmltag($item->label).'">'.dol_escape_htmltag($item->label).'</option>';
 			}
 		$select.='</select>';
 		$select.='<script>$(function(){$("#select_etiquette").select2()})</script>';
@@ -529,10 +561,10 @@ class Candidate extends Commonobject{
 	{
 		global $conf;
 		$id = (!empty($id)) ? $id : $name;
-		$select = '<select required class="flat" id="select_'.$id.'" name="'.$name.'" >';
+		$select = '<select required class="flat" id="select_'.dol_escape_htmltag($id).'" name="'.dol_escape_htmltag($name).'" >';
 	    	$select.='<option value="0">&nbsp;</option>';
 		$sql ='SELECT * FROM '.MAIN_DB_PREFIX.'socpeople';
-    	$sql .= ' WHERE entity = '.$conf->entity;
+    	$sql .= ' WHERE entity = '.(int) $conf->entity;
 
 		$resql=$this->db->query($sql);
 		if ($resql)
@@ -540,14 +572,14 @@ class Candidate extends Commonobject{
 			if ($this->db->num_rows($resql))
 			{
 				while ( $obj = $this->db->fetch_object($resql)) {
-					$select.='<option value="'.$obj->rowid.'"';
+					$select.='<option value="'.(int) $obj->rowid.'"';
 		            if ($obj->rowid == $value) $select.='selected';
-		            $select.=' data-id="'.$obj->rowid.'">'.$obj->firstname.' '.$obj->lastname.'</option>';
+		            $select.=' data-id="'.(int) $obj->rowid.'">'.dol_escape_htmltag($obj->firstname).' '.dol_escape_htmltag($obj->lastname).'</option>';
 				};
 			}
 		}
 		$select.='</select>';
-		$select.='<script>$(function(){$("#select_'.$id.'").select2()})</script>';
+		$select.='<script>$(function(){$("#select_'.dol_escape_htmltag($id).'").select2()})</script>';
 
 	    return $select;
 	}
@@ -559,17 +591,17 @@ class Candidate extends Commonobject{
 		$origine = new Source($this->db);
 		$origine->fetchAll();
 		$nb=count($origine->rows);
-		$select = '<select class="flat" id="select_'.$id.'" name="'.$name.'"  >';
+		$select = '<select class="flat" id="select_'.dol_escape_htmltag($id).'" name="'.dol_escape_htmltag($name).'"  >';
 	    	$select.='<option value="0">&nbsp;</option>';
-			for ($i=0; $i < $nb; $i++) { 
+			for ($i=0; $i < $nb; $i++) {
 				$item=$origine->rows[$i];
-				$select.='<option value="'.$item->rowid.'"';
+				$select.='<option value="'.(int) $item->rowid.'"';
 	            if ($item->rowid == $value) $select.='selected';
-	            $select.='>'.$item->source.'</option>';
+	            $select.='>'.dol_escape_htmltag($item->source).'</option>';
 			}
     	
 		$select.='</select>';
-		$select.='<script>$(function(){$("#select_'.$id.'").select2()})</script>';
+		$select.='<script>$(function(){$("#select_'.dol_escape_htmltag($id).'").select2()})</script>';
 	    return $select;
 	}
 
@@ -597,17 +629,17 @@ class Candidate extends Commonobject{
 		$etapes = new CandidateStage($this->db);
 		$etapes->fetchAll();
 		$nb=count($etapes->rows);
-		$select = '<select class="flat" id="select_'.$id.'" name="'.$name.'"  >';
+		$select = '<select class="flat" id="select_'.dol_escape_htmltag($id).'" name="'.dol_escape_htmltag($name).'"  >';
 	    	$select.='<option value="0">&nbsp;</option>';
-			for ($i=0; $i < $nb; $i++) { 
+			for ($i=0; $i < $nb; $i++) {
 				$item=$etapes->rows[$i];
-				$select.='<option value="'.$item->rowid.'"';
+				$select.='<option value="'.(int) $item->rowid.'"';
 	            if ($item->rowid == $value) $select.='selected';
-	            $select.='>'.$langs->trans($item->label).'</option>';
+	            $select.='>'.dol_escape_htmltag($langs->trans($item->label)).'</option>';
 			}
-    	
+
 		$select.='</select>';
-		$select.='<script>$(function(){$("#select_'.$id.'").select2()})</script>';
+		$select.='<script>$(function(){$("#select_'.dol_escape_htmltag($id).'").select2()})</script>';
 	    return $select;
 	}
 
@@ -618,17 +650,17 @@ class Candidate extends Commonobject{
 		// $Candidate = new Candidate($this->db);
 		$this->fetchAll();
 		$nb=count($this->rows);
-		$select = '<select class="flat" id="select_'.$id.'" name="'.$name.'"  >';
+		$select = '<select class="flat" id="select_'.dol_escape_htmltag($id).'" name="'.dol_escape_htmltag($name).'"  >';
 	    	$select.='<option value="0">&nbsp;</option>';
-			for ($i=0; $i < $nb; $i++) { 
+			for ($i=0; $i < $nb; $i++) {
 				$item=$this->rows[$i];
-				$select.='<option value="'.$item->rowid.'"';
+				$select.='<option value="'.(int) $item->rowid.'"';
 	            if ($item->rowid == $value) $select.='selected';
-	            $select.='>'.$langs->trans($item->sujet).'</option>';
+	            $select.='>'.dol_escape_htmltag($langs->trans($item->sujet)).'</option>';
 			}
-    	
+
 		$select.='</select>';
-		$select.='<script>$(function(){$("#select_'.$id.'").select2()})</script>';
+		$select.='<script>$(function(){$("#select_'.dol_escape_htmltag($id).'").select2()})</script>';
 	    return $select;
 	}
 
@@ -636,20 +668,24 @@ class Candidate extends Commonobject{
 	{
 		global $conf;
 		// $select = '<select name="majors" id="select_majors">';
+		$select = '';    // defined even when the empty entry is not asked for (options are concatenated below)
 		if($empty)
-			$select='<option></option>';
+			$select.='<option></option>';
 		$sql = 'SELECT * FROM '.MAIN_DB_PREFIX.'rect_majors';
-    	$sql .= ' WHERE entity = '.$conf->entity;
+    	$sql .= ' WHERE entity = '.(int) $conf->entity;
 
 		if($filter)
 			$sql .= ' '.$filter;
 		$resql = $this->db->query($sql);
 		if($resql){
 			while ($obj=$this->db->fetch_object($resql)) {
-				$select .= '<option value="'.$obj->rowid.'" >'.$obj->label.'</option>';
+				// option markup: the value is an int and the label is escaped (text of the <option>)
+				$select .= '<option value="'.(int) $obj->rowid.'" >'.dol_escape_htmltag((string) $obj->label).'</option>';
 			}
+			$this->db->free($resql);
 		}
 		// $select .= '</select>';
+		$value = (int) $value;
 		$select = str_replace('value="'.$value.'"','value="'.$value.'" selected', $select);
 
 		return $select;
@@ -661,12 +697,14 @@ class Candidate extends Commonobject{
 
 		// $select = '<select name="majors" id="select_degrees">';
 		$sql = 'SELECT * FROM '.MAIN_DB_PREFIX.'rect_degrees';
-    	$sql .= ' WHERE entity = '.$conf->entity;
+    	$sql .= ' WHERE entity = '.(int) $conf->entity;
 		$resql = $this->db->query($sql);
 		if($resql){
 			while ($obj=$this->db->fetch_object($resql)) {
-				$select .= '<option value="'.(int) $obj->rowid.'">'.dol_escape_htmltag($obj->label, 0).'</option>';
+				// option markup: the value is an int and the label is escaped (text of the <option>)
+				$select .= '<option value="'.(int) $obj->rowid.'">'.dol_escape_htmltag((string) $obj->label, 0).'</option>';
 			}
+			$this->db->free($resql);
 		}
 		// $select .= '</select>';
 		$select = str_replace('value="'.(int) $value.'"','value="'.(int) $value.'" selected', $select);
@@ -747,43 +785,59 @@ class RecruitmentDegree extends Commonobject
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
 		$sql  = "INSERT INTO " . MAIN_DB_PREFIX .$this->table_element." ( ";
-		foreach ($insert as $column => $value) {
-			if($value != ""){
-				$sql_column .= " , `".$column."`";
-				$sql_value .= (is_numeric($value)) ? ", ".$value : ", '".$this->db->escape($value)."'";
+		$sql_column = $sql_value = '';
+		if (is_array($insert)) foreach ($insert as $column => $value) {
+			if (!preg_match('/^[A-Za-z0-9_]+$/', $column)) {
+				$this->errors[] = 'Invalid column name '.$column;
+				continue;
 			}
+			if($value !== "" && $value !== null){
+				$sql_column .= " , `".$column."`";
+				$sql_value .= ", ".recrutement_sql_value($value);
+			}
+		}
+		if ($sql_column === '') {
+			$this->errors[] = 'No valid column to insert';
+			return 0;
 		}
 		$sql .= substr($sql_column, 2)." ) VALUES ( ".substr($sql_value, 2)." )";
 		$resql = $this->db->query($sql);
 
 		if (!$resql) {
-			$this->db->rollback();
 			$this->errors[] = 'Error '.get_class($this).' '. $this->db->lasterror();
-			print_r($this->errors);die();
+			dol_syslog(__METHOD__.' '.$this->db->lasterror(), LOG_ERR);
 			return 0;
-		} 
+		}
 
-		return $this->db->db->insert_id;
+		return $this->db->last_insert_id(MAIN_DB_PREFIX.$this->table_element);
 	}
 
-	
+
 	public function update($id, array $data)
 	{
+		global $conf;
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
-		if (!$id || $id <= 0)
+		$id = (int) $id;
+		if (!$id)
 			return false;
 
 		// Update request
 		$sql = 'UPDATE ' . MAIN_DB_PREFIX . $this->table_element  . ' SET ';
+		$set = '';
 		if (count($data) && is_array($data))
 			foreach ($data as $key => $val) {
-				$val = is_numeric($val) ? $val : '"'. $val .'"';
-				$sql .= '`'. $key. '` = '. $val .',';
+				if (!preg_match('/^[A-Za-z0-9_]+$/', $key)) {
+					$this->errors[] = 'Invalid column name '.$key;
+					continue;
+				}
+				$set .= '`'. $key. '` = '.recrutement_sql_value($val).',';
 			}
-		$sql  = substr($sql, 0, -1);
+		if ($set === '') return false;
+		$sql  .= substr($set, 0, -1);
 		$sql .= ' WHERE  rowid = ' . $id;
-        
+		$sql .= ' AND entity = '.(int) $conf->entity;    // same entity predicate as fetch() (llx_rect_degrees carries the column)
+
         // echo $sql."<br>";
         // die;
 		$this->db->begin();
@@ -791,7 +845,7 @@ class RecruitmentDegree extends Commonobject
 
 		if (!$resql) {
 			$this->db->rollback();
-			
+
 			$this->error 	= 'Error ' . $this->db->lasterror();
 			$this->errors[] = $this->error;
 			dol_syslog(__METHOD__ . ' ' . join(',', $this->errors), LOG_ERR);
@@ -803,14 +857,16 @@ class RecruitmentDegree extends Commonobject
 			return 1;
 		}
 	}
-	
+
 	public function delete()
 	{
+		global $conf;
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
 		$this->db->begin();
 
-		$sql 	= 'DELETE FROM ' . MAIN_DB_PREFIX . $this->table_element .' WHERE  rowid = ' . $this->rowid;
+		$sql 	= 'DELETE FROM ' . MAIN_DB_PREFIX . $this->table_element .' WHERE  rowid = ' . (int) $this->rowid;
+		$sql .= ' AND entity = '.(int) $conf->entity;    // same entity predicate as fetch()
 		$resql 	= $this->db->query($sql);
 
 		if (!$resql) {
@@ -826,9 +882,9 @@ class RecruitmentDegree extends Commonobject
 			return 1;
 		}
 	}
-	
-	
-	
+
+
+
 	public function fetchAll($sortorder = '', $sortfield = '', $limit = 0, $offset = 0, $filter = '',$id = '',$month='')
 	{
 		global $conf;
@@ -840,18 +896,18 @@ class RecruitmentDegree extends Commonobject
 	
 
 		$sql = 'SELECT *  FROM ' . MAIN_DB_PREFIX .$this->table_element;
-    	$sql .= ' WHERE entity = '.$conf->entity;
+    	$sql .= ' WHERE entity = '.(int) $conf->entity;
 
 		if (!empty($filter)) {
 			$sql .=  ' '.$filter;
 		}
-		
+
 		if (!empty($sortfield)) {
 			$sql .= $this->db->order($sortfield, $sortorder);
-		}	
+		}
 		if (!empty($limit)) {
-			$sql .= $this->db->plimit($limit,$offset);
-		}	
+			$sql .= $this->db->plimit((int) $limit, (int) $offset);
+		}
 		$this->rows = array();
 		$resql 		 = $this->db->query($sql);
 
@@ -862,8 +918,8 @@ class RecruitmentDegree extends Commonobject
 			while ($obj = $this->db->fetch_object($resql)) {
 				$line = new stdClass;
      	       	$line->rowid   = $obj->rowid;
-				$line->label   = $obj->label;			
-				$line->entity   = $obj->entity;			
+				$line->label   = $obj->label;
+				$line->entity   = $obj->entity;
 
 				$this->rows[]  = $line;
 			}
@@ -872,8 +928,6 @@ class RecruitmentDegree extends Commonobject
 		} else {
 			$this->error 	= 'Error ' . $this->db->lasterror();
 			$this->errors[] = $this->error;
-			print_r($this->error);
-			die();
 			dol_syslog(__METHOD__ . ' ' . join(',', $this->errors), LOG_ERR);
 			return -1;
 		}
@@ -884,9 +938,10 @@ class RecruitmentDegree extends Commonobject
 		global $conf;
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
+		$id = (int) $id;
 		$sql = 'SELECT * FROM ' . MAIN_DB_PREFIX . $this->table_element ;
 		$sql .= ' WHERE rowid = '.$id;
-    	$sql .= ' AND entity = '.$conf->entity;
+    	$sql .= ' AND entity = '.(int) $conf->entity;
 		$resql = $this->db->query($sql);
 		if ($resql) {
 			$numrows = $this->db->num_rows($resql);
@@ -911,11 +966,13 @@ class RecruitmentDegree extends Commonobject
 			return -1;
 		}
 	}
-	
+
 	public function LabelArr()
 	{
-		
+		global $conf;
+		$data = array();
     	$sql = "SELECT * FROM ".MAIN_DB_PREFIX.$this->table_element;
+    	$sql .= ' WHERE entity = '.(int) $conf->entity;
     	$resql = $this->db->query($sql);
 
 		if ($resql) {
@@ -930,14 +987,13 @@ class RecruitmentDegree extends Commonobject
 		return $data;
 	}
 
-	
-
 	public function IdDegrees()
 	{
 		global $conf;
-		
+		$data = array();
+
     	$sql = "SELECT * FROM ".MAIN_DB_PREFIX.$this->table_element;
-    	$sql .= ' WHERE entity = '.$conf->entity;
+    	$sql .= ' WHERE entity = '.(int) $conf->entity;
 
     	$resql = $this->db->query($sql);
 
@@ -962,11 +1018,16 @@ class RecruitmentDegree extends Commonobject
 	    $nodatarole = '';
 	    $id = (!empty($id)) ? $id : $name;
 
+	    $val = ($val === 'rowid') ? 'rowid' : preg_replace('/[^a-zA-Z0-9_]/', '', $val);
+	    $opt = ($opt === 'label') ? 'label' : preg_replace('/[^a-zA-Z0-9_]/', '', $opt);
+	    $name = preg_replace('/[^a-zA-Z0-9_]/', '', $name);
+	    $attr = preg_replace('/[<>]/', '', $attr);
+
 	    $moreforfilter.='<select width="100%" '.$attr.' class="flat" id="select_degrees" name="'.$name.'">';
 	    if ($showempty) $moreforfilter.='<option value="0">&nbsp;</option>';
 
     	$sql = "SELECT ".$val.",".$opt." FROM ".MAIN_DB_PREFIX.$this->table_element;
-    	$sql .= ' WHERE entity = '.$conf->entity;
+    	$sql .= ' WHERE entity = '.(int) $conf->entity;
 
 		//echo $sql."<br>";
     	$resql = $this->db->query($sql);
@@ -975,9 +1036,9 @@ class RecruitmentDegree extends Commonobject
 			$num = $this->db->num_rows($resql);
 
 			while ($obj = $this->db->fetch_object($resql)) {
-				$moreforfilter.='<option value="'.$obj->$val.'"';
+				$moreforfilter.='<option value="'.(int) $obj->$val.'"';
 	            if ($obj->$val == $selected) $moreforfilter.=' selected';
-	            $moreforfilter.='>'.$obj->$opt.'</option>';
+	            $moreforfilter.='>'.dol_escape_htmltag($obj->$opt).'</option>';
 			}
 			$this->db->free($resql);
 		}
@@ -994,7 +1055,7 @@ class RecruitmentDegree extends Commonobject
 
         $result='';
         $label='';
-        $url = dol_buildpath('/sghr/recruitment/candidates/degrees/card.php?id='.$this->rowid,2);
+        $url = dol_buildpath('/sghr/recruitment/candidates/degrees/card.php?id='.(int) $this->rowid,2);
 
         $linkclose='';
         if (empty($notooltip))
@@ -1010,12 +1071,12 @@ class RecruitmentDegree extends Commonobject
 
 		$ref = '';
 		if($this->num)
-    		$ref .= '<b>'.$this->num.'</b> - ';
+    		$ref .= '<b>'.(int) $this->num.'</b> - ';
 
         if(!empty($this->label)){
-        	$ref.=$this->label;
+        	$ref.=dol_escape_htmltag($this->label);
         }else
-        	$ref.=$this->rowid;
+        	$ref.=(int) $this->rowid;
 
         if ($ref) {
             $linkstart = '<a href="'.$url.'" ';
@@ -1046,13 +1107,15 @@ class RecruitmentDegree extends Commonobject
 
 		$object->load_previous_next_ref('', $fieldid, 0);
 
-		$navurl = $_SERVER["PHP_SELF"];
+		$navurl = dol_escape_htmltag($_SERVER["PHP_SELF"]);
 
-		$page = GETPOST('page');
+		$page = GETPOST('page', 'int');
 
 		// accesskey is for Windows or Linux:  ALT + key for chrome, ALT + SHIFT + KEY for firefox
 		// accesskey is for Mac:               CTRL + key for all browsers
-		$stringforfirstkey = $langs->trans("KeyboardShortcut");
+		$paramid = preg_replace('/[^a-zA-Z0-9_]/', '', $paramid);
+		$moreparam = preg_replace('/[^&=a-zA-Z0-9_%\.\-]/', '', $moreparam);
+		$stringforfirstkey = dol_escape_htmltag($langs->trans("KeyboardShortcut"));
 		if ($conf->browser->name == 'chrome')
 		{
 		    $stringforfirstkey .= ' ALT +';
@@ -1148,43 +1211,58 @@ class rect_majors extends Commonobject
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
 		$sql  = "INSERT INTO " . MAIN_DB_PREFIX .$this->table_element." ( ";
-		foreach ($insert as $column => $value) {
-			if($value != ""){
-				$sql_column .= " , `".$column."`";
-				$sql_value .= (is_numeric($value)) ? ", ".$value : ", '".$this->db->escape($value)."'";
+		$sql_column = $sql_value = '';
+		if (is_array($insert)) foreach ($insert as $column => $value) {
+			if (!preg_match('/^[A-Za-z0-9_]+$/', $column)) {
+				$this->errors[] = 'Invalid column name '.$column;
+				continue;
 			}
+			if ($value !== "" && $value !== null) {
+				$sql_column .= " , `".$column."`";
+				$sql_value .= ", ".recrutement_sql_value($value);
+			}
+		}
+		if ($sql_column === '') {
+			$this->errors[] = 'No valid column to insert';
+			return 0;
 		}
 		$sql .= substr($sql_column, 2)." ) VALUES ( ".substr($sql_value, 2)." )";
 		$resql = $this->db->query($sql);
 
 		if (!$resql) {
-			$this->db->rollback();
 			$this->errors[] = 'Error '.get_class($this).' '. $this->db->lasterror();
-			// print_r($this->errors);die();
+			dol_syslog(__METHOD__.' '.$this->db->lasterror(), LOG_ERR);
 			return 0;
-		} 
+		}
 
-		return $this->db->db->insert_id;
+		return $this->db->last_insert_id(MAIN_DB_PREFIX.$this->table_element);
 	}
 
-	
+
 	public function update($id, array $data)
 	{
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
-		if (!$id || $id <= 0)
+		$id = (int) $id;
+		if (!$id)
 			return false;
 
 		// Update request
 		$sql = 'UPDATE ' . MAIN_DB_PREFIX . $this->table_element  . ' SET ';
+		$set = '';
 		if (count($data) && is_array($data))
 			foreach ($data as $key => $val) {
-				$val = is_numeric($val) ? $val : '"'. $val .'"';
-				$sql .= '`'. $key. '` = '. $val .',';
+				if (!preg_match('/^[A-Za-z0-9_]+$/', $key)) {
+					$this->errors[] = 'Invalid column name '.$key;
+					continue;
+				}
+				$set .= '`'. $key. '` = '.recrutement_sql_value($val).',';
 			}
-		$sql  = substr($sql, 0, -1);
+		if ($set === '') return false;
+		$sql  .= substr($set, 0, -1);
 		$sql .= ' WHERE  rowid = ' . $id;
-        
+		$sql .= ' AND entity = '.(int) $conf->entity;    // same entity predicate as fetch() (llx_rect_majors carries the column)
+
         // echo $sql."<br>";
         // die;
 		$this->db->begin();
@@ -1192,7 +1270,7 @@ class rect_majors extends Commonobject
 
 		if (!$resql) {
 			$this->db->rollback();
-			
+
 			$this->error 	= 'Error ' . $this->db->lasterror();
 			$this->errors[] = $this->error;
 			dol_syslog(__METHOD__ . ' ' . join(',', $this->errors), LOG_ERR);
@@ -1204,14 +1282,16 @@ class rect_majors extends Commonobject
 			return 1;
 		}
 	}
-	
+
 	public function delete()
 	{
+		global $conf;
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
 		$this->db->begin();
 
-		$sql 	= 'DELETE FROM ' . MAIN_DB_PREFIX . $this->table_element .' WHERE  rowid = ' . $this->rowid;
+		$sql 	= 'DELETE FROM ' . MAIN_DB_PREFIX . $this->table_element .' WHERE  rowid = ' . (int) $this->rowid;
+		$sql .= ' AND entity = '.(int) $conf->entity;    // same entity predicate as fetch()
 		$resql 	= $this->db->query($sql);
 
 		if (!$resql) {
@@ -1240,7 +1320,7 @@ class rect_majors extends Commonobject
 	
 
 		$sql = 'SELECT *  FROM ' . MAIN_DB_PREFIX .$this->table_element;
-    	$sql .= ' WHERE entity = '.$conf->entity;
+    	$sql .= ' WHERE entity = '.(int) $conf->entity;
 
 
 		if (!empty($filter)) {
@@ -1251,8 +1331,8 @@ class rect_majors extends Commonobject
 			$sql .= $this->db->order($sortfield, $sortorder);
 		}	
 		if (!empty($limit)) {
-			$sql .= $this->db->plimit($limit,$offset);
-		}	
+			$sql .= $this->db->plimit((int) $limit, (int) $offset);
+		}
 		$this->rows = array();
 		$resql 		 = $this->db->query($sql);
 		if ($resql) {
@@ -1274,8 +1354,6 @@ class rect_majors extends Commonobject
 		} else {
 			$this->error 	= 'Error ' . $this->db->lasterror();
 			$this->errors[] = $this->error;
-			print_r($this->error);
-			die();
 			dol_syslog(__METHOD__ . ' ' . join(',', $this->errors), LOG_ERR);
 			return -1;
 		}
@@ -1286,9 +1364,10 @@ class rect_majors extends Commonobject
 		global $conf;
 		dol_syslog(__METHOD__, LOG_DEBUG);
 
+		$id = (int) $id;
 		$sql = 'SELECT * FROM ' . MAIN_DB_PREFIX . $this->table_element ;
 		$sql .= ' WHERE rowid = '.$id;
-    	$sql .= ' AND entity = '.$conf->entity;
+    	$sql .= ' AND entity = '.(int) $conf->entity;
 
 		$resql = $this->db->query($sql);
 		if ($resql) {
@@ -1318,9 +1397,10 @@ class rect_majors extends Commonobject
 	
 	public function LabelArr()
 	{
-		
+		global $conf;
+		$data = array();
     	$sql = "SELECT * FROM ".MAIN_DB_PREFIX.$this->table_element;
-    	$sql .= ' WHERE entity = '.$conf->entity;
+    	$sql .= ' WHERE entity = '.(int) $conf->entity;
     	$resql = $this->db->query($sql);
 
 		if ($resql) {
@@ -1340,8 +1420,9 @@ class rect_majors extends Commonobject
 	public function IdDegrees()
 	{
 		global $conf;
+		$data = array();
     	$sql = "SELECT * FROM ".MAIN_DB_PREFIX.$this->table_element;
-    	$sql .= ' WHERE entity = '.$conf->entity;
+    	$sql .= ' WHERE entity = '.(int) $conf->entity;
     	$resql = $this->db->query($sql);
 
 		if ($resql) {
@@ -1365,11 +1446,16 @@ class rect_majors extends Commonobject
 	    $nodatarole = '';
 	    $id = (!empty($id)) ? $id : $name;
 
+	    $val = ($val === 'rowid') ? 'rowid' : preg_replace('/[^a-zA-Z0-9_]/', '', $val);
+	    $opt = ($opt === 'label') ? 'label' : preg_replace('/[^a-zA-Z0-9_]/', '', $opt);
+	    $name = preg_replace('/[^a-zA-Z0-9_]/', '', $name);
+	    $attr = preg_replace('/[<>]/', '', $attr);
+
 	    $moreforfilter.='<select width="100%" '.$attr.' class="flat" id="select_degrees" name="'.$name.'">';
 	    if ($showempty) $moreforfilter.='<option value="0">&nbsp;</option>';
 
     	$sql = "SELECT ".$val.",".$opt." FROM ".MAIN_DB_PREFIX.$this->table_element;
-    	$sql .= ' WHERE entity = '.$conf->entity;
+    	$sql .= ' WHERE entity = '.(int) $conf->entity;
 		//echo $sql."<br>";
     	$resql = $this->db->query($sql);
 
@@ -1377,9 +1463,9 @@ class rect_majors extends Commonobject
 			$num = $this->db->num_rows($resql);
 
 			while ($obj = $this->db->fetch_object($resql)) {
-				$moreforfilter.='<option value="'.$obj->$val.'"';
+				$moreforfilter.='<option value="'.(int) $obj->$val.'"';
 	            if ($obj->$val == $selected) $moreforfilter.=' selected';
-	            $moreforfilter.='>'.$obj->$opt.'</option>';
+	            $moreforfilter.='>'.dol_escape_htmltag($obj->$opt).'</option>';
 			}
 			$this->db->free($resql);
 		}
@@ -1397,7 +1483,7 @@ class rect_majors extends Commonobject
 
         $result='';
         $label='';
-        $url = dol_buildpath('/sghr/recruitment/candidates/degrees/cardmajor.php?id='.$this->rowid.'&id_degree='.$this->fk_degree,2);
+        $url = dol_buildpath('/sghr/recruitment/candidates/degrees/cardmajor.php?id='.(int) $this->rowid.'&id_degree='.(int) $this->fk_degree,2);
 
         $linkclose='';
         if (empty($notooltip))
@@ -1413,12 +1499,12 @@ class rect_majors extends Commonobject
 
 		$ref = '';
 		if($this->num)
-    		$ref .= '<b>'.$this->num.'</b> - ';
+    		$ref .= '<b>'.(int) $this->num.'</b> - ';
 
         if(!empty($this->label)){
-        	$ref.=$this->label;
+        	$ref.=dol_escape_htmltag($this->label);
         }else
-        	$ref.=$this->rowid;
+        	$ref.=(int) $this->rowid;
 
         if ($ref) {
             $linkstart = '<a href="'.$url.'" ';
@@ -1449,13 +1535,15 @@ class rect_majors extends Commonobject
 
 		$object->load_previous_next_ref('', $fieldid, 0);
 
-		$navurl = $_SERVER["PHP_SELF"];
+		$navurl = dol_escape_htmltag($_SERVER["PHP_SELF"]);
 
-		$page = GETPOST('page');
+		$page = GETPOST('page', 'int');
 
 		// accesskey is for Windows or Linux:  ALT + key for chrome, ALT + SHIFT + KEY for firefox
 		// accesskey is for Mac:               CTRL + key for all browsers
-		$stringforfirstkey = $langs->trans("KeyboardShortcut");
+		$paramid = preg_replace('/[^a-zA-Z0-9_]/', '', $paramid);
+		$moreparam = preg_replace('/[^&=a-zA-Z0-9_%\.\-]/', '', $moreparam);
+		$stringforfirstkey = dol_escape_htmltag($langs->trans("KeyboardShortcut"));
 		if ($conf->browser->name == 'chrome')
 		{
 		    $stringforfirstkey .= ' ALT +';

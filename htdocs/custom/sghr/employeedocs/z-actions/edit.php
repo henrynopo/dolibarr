@@ -1,113 +1,93 @@
 <?php
 
-if($id ){
-    $employeeDocs->fetchAll('','',0,0,' and rowid = '.$id);
-    $item = $employeeDocs->rows[0];
-    if ($user->id != $employeeDocs->fk_user && empty($user->admin)) {
-        accessforbidden();
-    }
+// Fragment of card.php, loaded after its entry gate (the rights and the token are checked there too): a direct call is refused.
+if (!defined('DOL_URL_ROOT')) {
+	die('Forbidden');
 }
-
 if ($action == 'update' && $request_method === 'POST') {
 
-    $sendmail=GETPOST('sendmail');
-    $page  = GETPOST('page');
-    global $dolibarr_main_data_root;
-    $d_issue = GETPOST('issuedate');
-    $d_expiry = GETPOST('expirydate');
-    $destinataire = GETPOST('destinataire');
-    $description = GETPOST('description');
-
-    $employeeDocs->fetchAll('','',0,0,' and rowid = '.$id);
-    $item = $employeeDocs->rows[0];
-    // print_r(json_encode($_FILES['file']['name']));die();
-    
-    $object = new EmployeeDocs($db);
-    $object->fetch($item->rowid);
-
-    // issuedate
-    $date1 = explode('/', $d_issue);
-    $issuedate = $date1[2]."-".$date1[1]."-".$date1[0];
-    $expirydate = '';
-    // expirydate
-    $expirydate = '';
-    if($d_expiry){
-
-        $date2 = explode('/', $d_expiry);
-        $expirydate = $date2[2]."-".$date2[1]."-".$date2[0];
+    // updating a document requires the write right and a valid CSRF token (sghr.lib.php is loaded by card.php)
+    if (!$docs_write) accessforbidden();
+    if (!is_object($item)) {
+        header('Location: ./index.php?page='.(int) $page);
+        exit;
+    }
+    if (!verifyToken(GETPOST('token', 'aZ09'))) {
+        setEventMessages($langs->trans('InvalidToken'), null, 'errors');
+        header('Location: ./card.php?id='.(int) $id.'&action=edit&page='.(int) $page);
+        exit;
     }
 
-    $entity = GETPOST('entity') ? GETPOST('entity') : $conf->entity;
+    // dates are posted as dd/mm/yyyy (an invalid or empty expiry date is stored as NULL)
+    $issuedate = EmployeeDocs::dateToSql(GETPOST('issuedate', 'alpha'));
+    $expirydate = EmployeeDocs::dateToSql(GETPOST('expirydate', 'alpha'));
 
-    $file='';
-    $number = GETPOST('number');
-    $emp = GETPOST('fk_user'); 
-    $document = GETPOST('fk_type_document');
-   
-    // print_r($file_deleted);die();
-    $data =  array( 
-        'fk_user'      =>  $emp,
+    $sendmail = (GETPOST('sendmail', 'int') ? 1 : 0);
+    $number = trim(GETPOST('number', 'alpha'));
+    $fk_user = GETPOST('fk_user', 'int');
+    $fk_type_document = GETPOST('fk_type_document', 'int');
+    $destinataire = trim(GETPOST('destinataire', 'alpha'));
+    $description = trim(GETPOST('description', 'alphanohtml'));
+
+    // the employee must exist and belong to an entity visible from the current one, the type (optional) must belong to the current entity
+    $employee = EmployeeDocs::fetchVisibleUser($fk_user);
+    if ($fk_user > 0 && !is_object($employee)) {
+        setEventMessages($langs->trans('ErrorBadParameters'), null, 'errors');
+        header('Location: ./card.php?id='.(int) $id.'&action=edit&page='.(int) $page);
+        exit;
+    }
+    if ($fk_type_document > 0 && !EmployeeDocs::typeDocumentExists($fk_type_document)) {
+        setEventMessages($langs->trans('ErrorBadParameters'), null, 'errors');
+        header('Location: ./card.php?id='.(int) $id.'&action=edit&page='.(int) $page);
+        exit;
+    }
+
+    // A payslip / an IR8A is payroll data (see card.php): the record must not BECOME payroll-named (posted
+    // number, type or uploaded file names) without the payroll edit scope over the employee it is filed
+    // for, nor be moved to another employee without that scope when it already is payroll-named.
+    $updateCurrentNames = EmployeeDocs::storedFileNames($item->rowid, sghr_legacy_data_dir('docsemployes', (int) $conf->entity));
+    $updateUploadedNames = array();
+    if (isset($_FILES['file']['name']) && is_array($_FILES['file']['name'])) {
+        foreach ($_FILES['file']['name'] as $updateUploadedName) $updateUploadedNames[] = (string) $updateUploadedName;
+    }
+    $updatePayroll = sghr_is_legacy_payroll_document($item->number, EmployeeDocs::fetchTypeName($item->fk_type_document), implode(',', $updateCurrentNames))
+        || sghr_is_legacy_payroll_document($number, EmployeeDocs::fetchTypeName($fk_type_document), implode(',', $updateUploadedNames));
+    if ($updatePayroll && !sghr_can_access_legacy_payroll_document($db, $user, (int) $fk_user, 'edit')) {
+        accessforbidden();
+    }
+
+    // the record stays in the current entity (never the posted one)
+    $data =  array(
+        'fk_user'      =>  $fk_user,
         'file'         =>  '',
         'number'       =>  $number,
         'issuedate'    =>  $issuedate,
         'expirydate'   =>  $expirydate,
         'description'  =>  $description,
         'destinataire' =>  $destinataire,
-        'fk_type_document'     =>  $document,
+        'fk_type_document'     =>  $fk_type_document,
         'sendmail'   =>  $sendmail,
-        'entity'     =>  $entity,
 
     );
-    $isvalid = $employeeDocs->update($id, $data);
-    
-    $photo_deleted=GETPOST('photo_deleted');
-    if(!empty($photo_deleted)){
-        $upload_dir = $conf->docsemployes->multidir_output[$object->entity].'/'.$id.'/pictures/';
-        $photo_deleted=explode(',',$photo_deleted);
-        foreach ($photo_deleted as $value) {
-           unlink($upload_dir.$value);
-        }
-    }
-    $file_deleted=GETPOST('file_deleted');
-    if(!empty($file_deleted)){
-        $upload_dir = $conf->docsemployes->multidir_output[$object->entity].'/'.$id.'/files/';
-        $file_deleted=explode(',',$file_deleted);
-        foreach ($file_deleted as $value) {
-           unlink($upload_dir.$value);
-        }
-    }
+    $isvalid = $employeeDocs->update($item->rowid, $data);
 
+    $basedir = sghr_legacy_data_dir('docsemployes', (int) $conf->entity);
+    // files removed from the form are deleted, new ones are stored by extension (pictures/ or files/)
+    EmployeeDocs::deleteStoredFiles($item->rowid, $basedir, 'pictures', GETPOST('photo_deleted', 'alpha'));
+    EmployeeDocs::deleteStoredFiles($item->rowid, $basedir, 'files', GETPOST('file_deleted', 'alpha'));
+    $uploaderrors = array();
+    EmployeeDocs::storeUploadedFiles($item->rowid, $basedir, 'file', $uploaderrors);
 
-    $nb=count($_FILES['file']['name']);
-    for ($i=0; $i < $nb ; $i++) { 
-        $TFile = $_FILES['file'];
-
-        $allowed = array ('image/pjpeg', 'image/jpeg', 'image/JPG', 'image/X-PNG', 'image/PNG', 'image/png', 'image/x-png');
-        if (in_array($_FILES['file']['type'][$i], $allowed)) {
-            $upload_dir = $conf->docsemployes->multidir_output[$object->entity].'/'.$id.'/pictures/';
-        }else{
-            $upload_dir = $conf->docsemployes->multidir_output[$object->entity].'/'.$id.'/files/';
-        }
-            
-        if (dol_mkdir($upload_dir) >= 0)
-        {
-            $destfull = $upload_dir.$TFile['name'][$i];
-            $info = pathinfo($destfull);
-
-            $filname = dol_sanitizeFileName($TFile['name'][$i]);
-            $destfull   = $info['dirname'].'/'.$filname;
-            $destfull   = dol_string_nohtmltag($destfull);
-            $resupload  = dol_move_uploaded_file($TFile['tmp_name'][$i], $destfull, 0, 0, $TFile['error'][$i], 0);
-        }
-    }
-
-
-  
     if ($isvalid > 0) {
-        header('Location: ./card.php?id='.$id);
+        foreach ($uploaderrors as $uploaderror) {
+            setEventMessages($uploaderror, null, 'errors');
+        }
+        header('Location: ./card.php?id='.((int) $item->rowid).'&page='.(int) $page);
         exit;
     } else {
-        header('Location: ./card.php?id='. $id .'&update=0');
+        dol_syslog('sghr employeedocs update failed: '.join(',', $employeeDocs->errors), LOG_ERR);
+        setEventMessages($langs->trans('Error'), null, 'errors');
+        header('Location: ./card.php?id='.((int) $item->rowid).'&action=edit&page='.(int) $page);
         exit;
     }
 }
@@ -147,47 +127,46 @@ $dir_icon=dol_buildpath("/sghr/employeedocs/img",2);
 
 if($action == "edit" || $action == "deleteall"){
 
+    if (!is_object($item)) {
+        // unknown record: nothing to show (card.php already refused the id)
+        exit;
+    }
+    $recordid = (int) $item->rowid;
+    $basedir = sghr_legacy_data_dir('docsemployes', (int) $conf->entity);
+
+    // files already stored for the record, in the two allowed subdirectories (hidden and unsafe names are ignored)
+    $documents = array('pictures' => array(), 'files' => array());
+    foreach (array('pictures', 'files') as $subdir) {
+        $listdir = $basedir.'/'.$recordid.'/'.$subdir;
+        if (is_dir($listdir)) {
+            foreach (scandir($listdir) as $stored) {
+                if (substr($stored, 0, 1) !== '.' && EmployeeDocs::getStoredFile($recordid, $basedir, $subdir, $stored) !== '') {
+                    $documents[$subdir][] = $stored;
+                }
+            }
+        }
+    }
+    $hasfiles = (count($documents['pictures']) + count($documents['files'])) > 0;
 
     if($action == "deleteall"){
-        print $form->formconfirm("card.php?id=".$id."&page=".$page,$langs->trans('Confirmation') , $langs->trans('msgconfirmdelet'),"confirm_delete_all", 'index.php?page='.$page, 0, 1);
+        // deleting every file needs the delete right; the answer is a POST to the card, with the token
+        if (!$docs_delete) accessforbidden();
+        print $form->formconfirm("./card.php?id=".$recordid."&page=".(int) $page, $langs->trans('Confirm'), $langs->trans('msgconfirmdelet'), "confirm_delete_all", array(array('type' => 'hidden', 'name' => 'id', 'value' => $recordid), array('type' => 'hidden', 'name' => 'page', 'value' => (int) $page)), 0, 0);
     }
-    // $h = 0;
-    // $head = array();
-    // $head[$h][0] = dol_buildpath("/sghr/employeedocs/card.php?id=".$id."&action=edit", 1);
-    // $head[$h][1] = $langs->trans($modname);
-    // $head[$h][2] = 'affichage';
-    // $h++;
-    // dol_fiche_head($head,'affichage',"",0,"logo@docsemployes");
 
-     // print '<div align="right"> <a href="./notifications/card.php?action=add"><input id="add_notification" align="right" class="add_ button" style="float: right;padding: 5px 10px !important;" value="Ajouter Notification" type="button"></a> </div> <br>';
+    print '<form method="post" action="'.dol_escape_htmltag($_SERVER["PHP_SELF"]).'" enctype="multipart/form-data" class="card_docsemploys">';
 
-    print '<form method="post" action="'.$_SERVER["PHP_SELF"].'" enctype="multipart/form-data" class="card_docsemploys">';
-    $employeeDocs->fetchAll('','',0,0,' and rowid = '.$id);
-    $item = $employeeDocs->rows[0];
-
-    $object = new EmployeeDocs($db);
-    $object->fetch($item->rowid);
-
+    print '<input type="hidden" name="token" value="'.newToken().'" />';
     print '<input type="hidden" name="action" value="update" />';
-    print '<input type="hidden" name="id" value="'.$id.'" />';
-    print '<input type="hidden" name="page" value="'.$page.'" />';
-    print '<input type="hidden" name="entity" value="'.$item->entity.'" />';
+    print '<input type="hidden" name="id" value="'.$recordid.'" />';
+    print '<input type="hidden" name="page" value="'.(int) $page.'" />';
 
 
-    $d=explode(' ', $item->issuedate);
-    $date_d = explode('-', $d[0]);
-    $issuedate = $date_d[2]."/".$date_d[1]."/".$date_d[0];
-
-    // expirydate
-    $expirydate = null;
-    if($item->expirydate){
-        $f=explode(' ', $item->expirydate);
-        $date_f = explode('-', $f[0]);
-        $expirydate = $date_f[2]."/".$date_f[1]."/".$date_f[0];
-    }
+    $issuedate = dol_escape_htmltag(EmployeeDocs::sqlDateToDmy($item->issuedate));
+    $expirydate = dol_escape_htmltag(EmployeeDocs::sqlDateToDmy($item->expirydate));
 
     if(!empty($conf->global->DOCSEMPLOYES_SEND_EMAIL)){
-        if($item->sendmail) $checked = 'checked';
+        $checked = $item->sendmail ? 'checked' : '';
         print '<div class="test_sendmail"><input id="cb1" class="flat checkforselect" type="checkbox" '.$checked.' name="sendmail" value="1"> <span class="title_sendmail">'.$langs->trans("test_sendmail_docs").'</span></div>';
     }
     print '<table class="border nc_table_" width="100%">';
@@ -200,12 +179,12 @@ if($action == "edit" || $action == "deleteall"){
 
     print '<tr>';
         print '<td>'.$langs->trans('Email').' </td>';
-        print '<td class="destinataire" > <input value="'.$item->destinataire.'" class="minwidth300" name="destinataire"> </td>';
+        print '<td class="destinataire" > <input value="'.dol_escape_htmltag($item->destinataire).'" class="minwidth300" name="destinataire"> </td>';
     print '</tr>';
 
     print '<tr>';
         print '<td >'.$langs->trans('numberdoc').'</td>';
-        print '<td ><input type="text" class="minwidth300" id="number" name="number" value="'.$item->number.'" required="required" autocomplete="off"/>';
+        print '<td ><input type="text" class="minwidth300" id="number" name="number" value="'.dol_escape_htmltag($item->number).'" required="required" autocomplete="off"/>';
 
         print '<td >'.$langs->trans('issuedate').'</td>';
         print '<td ><input type="text" class="datepickerdatefrformat" id="issuedate" name="issuedate" value="'.$issuedate.'" required="required" autocomplete="off"/>';
@@ -226,28 +205,17 @@ if($action == "edit" || $action == "deleteall"){
         print '<td colspan="3" id="documents">';
             print '<div id="wrapper_doc">';
                 print '<ul>';
-                    $dir = $conf->docsemployes->multidir_output[$object->entity].'/'.$id.'/pictures/';
-                    if(file_exists($dir)){
-                        if(is_dir($dir)){
-                            $documents=scandir($dir);
-                        }
-                        foreach ($documents as  $doc) {
-                            if (!in_array($doc,array(".","..","files"))) 
-                            { 
-                                print '<li>';
-                                    $minifile = getImageFileNameForSize($doc, '');  
-                                    $dt_files = getAdvancedPreviewUrl('docsemployes', $item->rowid.'/pictures/'.$minifile, 1, '&entity='.(!empty($object->entity)?$object->entity:$conf->entity));
-
-                                    print ' <a data-file="'.$minifile.'">' ;
-                                    print '<span class="remove_picture">Supprimer</span>';
-
-                                        print '<img class="photo" title="'.$minifile.'" alt="Fichier binaire" src="'.DOL_URL_ROOT.'/viewimage.php?modulepart=docsemployes&entity='.(!empty($object->entity)?$object->entity:$conf->entity).'&file='.$item->rowid.'/pictures/'.$minifile.'&perm=download" border="0" name="image" >';
-                                    print '</a> ';
-                                    print '<br>';
-                                    // print '<div class="files" align="center" data-file="'.$minifile.'">'.img_delete('default','class="remove_picture"').' <span class="name_file">'.dol_trunc($minifile, 10).'</span></div>';
-                                print '</li>';
-                            }
-                        }
+                    // pictures are shown by the card itself (card.php?id=..&type=pictures&viewimage=..)
+                    $cardurl = './card.php?id='.$recordid;
+                    foreach ($documents['pictures'] as $minifile) {
+                        $safename = dol_escape_htmltag($minifile);
+                        print '<li>';
+                            print ' <a data-file="'.$safename.'">' ;
+                            print '<span class="remove_picture">'.$langs->trans('Delete').'</span>';
+                            print '<img class="photo" title="'.$safename.'" alt="Fichier binaire" src="'.dol_escape_htmltag($cardurl.'&type=pictures&viewimage='.rawurlencode($minifile)).'" border="0" name="image" >';
+                            print '</a> ';
+                            print '<br>';
+                        print '</li>';
                     }
                 print '</ul>';
             print '</div>';
@@ -270,53 +238,30 @@ if($action == "edit" || $action == "deleteall"){
                         'xls'   => dol_buildpath('/sghr/employeedocs/images/xls.png',2),
                         'xlsx'  => dol_buildpath('/sghr/employeedocs/images/xls.png',2),
                         'txt'   => dol_buildpath('/sghr/employeedocs/images/text.png',2),
-                        'sans'  => dol_buildpath('/sghr/employeedocs/images/sans.png',2),
+                        'sans'  => dol_buildpath('/sghr/recruitment/images/sans.png',2),	// generic icon (no copy in employeedocs/images)
                     ];
 
-                    $dir = $conf->docsemployes->multidir_output[$object->entity].'/'.$id.'/files/';
-                    if(file_exists($dir)){
-                        if(is_dir($dir)){
-                            $documents=scandir($dir);
-                        }
-                        foreach ($documents as  $doc) {
-                            if (!in_array($doc,array(".","..","files"))) 
-                            { 
-                                print '<li>';
-                                    $minifile=getImageFileNameForSize($doc, '');  
-                                    $fileinfo = pathinfo($minifile);
-                                    $ext = $fileinfo['extension'];
-                                    if(array_key_exists($ext, $array_img)){
-                                        $src = $array_img[$ext];
-                                    }else{
-                                        $src = $array_img['sans'];
-                                    }
-                                    print '<span data-file="'.$minifile.'" class="remove_file">Supprimer</span>';
-                                    print '<img class="photo" alt="Fichier binaire" src="'.$src.'" border="0" name="image" >';
-                                    print '<br>';
-                                    // print '<div class="files" align="center" data-file="'.$minifile.'">'.img_delete('default','class="remove_file"').' <span class="name_file">'.dol_trunc($minifile, 10).'</span></div>';
-                                print '</li>';
-                            }
-                        }
+                    // files are listed with their icon; the download is served by the card (card.php?id=..&type=files&download=..)
+                    foreach ($documents['files'] as $minifile) {
+                        $safename = dol_escape_htmltag($minifile);
+                        $fileinfo = pathinfo($minifile);
+                        $ext = isset($fileinfo['extension']) ? strtolower($fileinfo['extension']) : '';
+                        $src = isset($array_img[$ext]) ? $array_img[$ext] : $array_img['sans'];
+                        print '<li>';
+                            print '<span data-file="'.$safename.'" class="remove_file">'.$langs->trans('Delete').'</span>';
+                            print '<img class="photo" title="'.$safename.'" alt="Fichier binaire" src="'.dol_escape_htmltag($src).'" border="0" name="image" >';
+                            print '<a href="'.dol_escape_htmltag('./card.php?id='.$recordid.'&type=files&download='.rawurlencode($minifile)).'" target="_blank">'.$safename.'</a>';
+                            print '<br>';
+                        print '</li>';
                     }
-                   
-                    // $caneditfield=1;
-                    // if ($caneditfield)
-                    // {
-                    //     if ($item->file) print "<br>\n";
-                    //     print '<table class="nobordernopadding">';
-                    //         print '<tr><td><input type="hidden" name="file_deleted" id="file_deleted" ></td></tr>';
-                    //     print '<tr><td><input type="file" class="flat" multiple name="file[]" multiple id="photoinput"></td></tr>';
-                    //     print '</table>';
-                    // }
-                
                 print '</ul>';
             print '</div>';
             print '<input type="file" class="flat" multiple name="file[]" multiple id="photoinput" >';
         print '</td>';
         print '<td style="vertical-align:bottom;">';
-            
-            if($documents){
-                print '  <a href="./card.php?action=deleteall&id='.$id.'" class="deleteallfils" align="right">'.$langs->trans("deleteAll").'</a>';
+            // "delete everything" submits the form printed after this one (POST with the token, on the card)
+            if($hasfiles && $docs_delete){
+                print '<button type="submit" form="deleteallform" class="deleteallfils" style="border:none;">'.$langs->trans("deleteAll").'</button>';
             }
             print '<input type="hidden" name="file_deleted" id="file_deleted" >';
             print '<input type="hidden" name="photo_deleted" id="photo_deleted" >';
@@ -325,7 +270,7 @@ if($action == "edit" || $action == "deleteall"){
 
     print '<tr>';
         print '<td >'.$langs->trans('description').'</td>';
-        print '<td  colspan="3"> <textarea name="description" style="width:100%"> '.$item->description.' </textarea> </td>';
+        print '<td  colspan="3"> <textarea name="description" style="width:100%"> '.dol_escape_htmltag($item->description).' </textarea> </td>';
     print '</tr>';
 
     print '</tbody>';
@@ -337,14 +282,23 @@ if($action == "edit" || $action == "deleteall"){
     print '<tr>';
         print '<td colspan="2" align="center">';
         print '<br>';
-        print '<input type="submit" class="inpt_valid" style="display:none;" value="'.$langs->trans('Valider').'" name="bouton" class="butAction" />';
+        print '<input type="submit" class="inpt_valid butAction" style="display:none;" value="'.$langs->trans('Validate').'" name="bouton" />';
         print '<a class="butAction bt_valid">'.$langs->trans('Validate').'</a>';
-        print '<a href="./card.php?id='.$id.'" class="butAction">'.$langs->trans('Annuler').'</a>';
+        print '<a href="./card.php?id='.$recordid.'" class="butAction">'.$langs->trans('Cancel').'</a>';
         print '</td>';
     print '</tr>';
     print '</table>';
 
     print '</form>';
-       
+
+    if($hasfiles && $docs_delete){
+        // form of the "delete everything" button of the files row (kept outside the edit form: forms can not be nested)
+        print '<form id="deleteallform" method="post" action="./card.php?id='.$recordid.'">';
+        print '<input type="hidden" name="token" value="'.newToken().'" />';
+        print '<input type="hidden" name="action" value="deleteall" />';
+        print '<input type="hidden" name="id" value="'.$recordid.'" />';
+        print '<input type="hidden" name="page" value="'.(int) $page.'" />';
+        print '</form>';
+    }
 }
 ?>

@@ -1,121 +1,134 @@
 <?php
+// Fragment of a card page (included after its gate): never a direct entry point
+if (!isset($GLOBALS['db']) || !is_object($GLOBALS['db'])) die('Forbidden');
+// Fragment included by skill_admin/card.php only: entry gate, rights (cv->write) and CSRF token are checked by the includer.
 
 if ($action == 'update' && $request_method === 'POST') {
 
-    $page  = GETPOST('page');
+	global $conf;
 
-    // $d1 = GETPOST('debut');
-    // $f1 = GETPOST('fin');
-   
-    $name = addslashes(GETPOST('name'));
-    // $data =  array( 
-    //     'name'  =>  $name,
-    //     'icon'  =>  $icon,
-    // );
-    $entity  = (GETPOSTISSET('entity') ? GETPOST('entity', 'int') : $conf->entity);
+	$page = (int) GETPOST('page', 'int');
 
-    $data['name'] = $name;
-    $data['entity'] = $entity;
-    if(!empty($icon))
-        $data['icon'] = $icon;
+	$name = GETPOST('name', 'alphanohtml');	// no addslashes(): Skill::update() escapes the value for the database
+	$fetchresult = $Skill->fetch($id);
+	if ($fetchresult <= 0) {	// unknown id (or row of another entity): nothing to update
+		setEventMessages($langs->trans('Error'), null, 'errors');
+		header('Location: ./index.php?page='.$page);
+		exit;
+	}
+	if ($name === '') {
+		setEventMessages($langs->trans('ErrorFieldFormat'), null, 'errors');
+		header('Location: ./card.php?id='.(int) $id.'&action=edit&page='.$page);
+		exit;
+	}
+	$oldicon = (string) $Skill->icon;
 
-    $isvalid = $Skill->update($id, $data);
-    $Skill->fetch($id);
+	// The entity is never taken from the request: a skill can not be moved to another entity from this form.
+	$data = array('name' => $name, 'entity' => (int) $conf->entity);
 
-    if ($isvalid > 0) {
-        $dir = DOL_DATA_ROOT.'/ecv'.'/Skill/';
-        
+	$isvalid = $Skill->update($id, $data);
 
-        if ($_FILES['icon'] && isset($_FILES['icon']['name']) && !empty($_FILES['icon']['name'])) { 
-            if($Skill->icon && $_FILES['icon']['name']){
-                $file=$dir."/".$Skill->icon;
-                unlink($file);
-            }
-            $TFile = $_FILES['icon'];
-            $copie = array('icon' => dol_sanitizeFileName($TFile['name'],''));
-            $upload_dir = DOL_DATA_ROOT.'/ecv'.'/Skill/';
-            if (dol_mkdir($upload_dir) >= 0)
-            {
-                $destfull = $upload_dir.$TFile['name'];
-                $info     = pathinfo($destfull); 
-                
-                $filname    = dol_sanitizeFileName($TFile['name'],'');
-                $destfull   = $info['dirname'].'/'.$filname;
-                $destfull   = dol_string_nohtmltag($destfull);
-                $resupload  = dol_move_uploaded_file($TFile['tmp_name'], $destfull, 0, 0, $TFile['error'], 0);
-                $Skill->update($id,$copie);
-            }
-        }
+	if ($isvalid > 0) {
+		// New icon (optional): image allow-list + real image content (cvValidateIconUpload() returns the sanitised file name).
+		if (isset($_FILES['icon']) && !empty($_FILES['icon']['name'])) {
+			$iconname = cvValidateIconUpload($_FILES['icon']['tmp_name'], $_FILES['icon']['name']);
+			if ($iconname === '') {
+				setEventMessages($langs->trans('ErrorFieldFormat'), null, 'errors');
+			} else {
+				$upload_dir = DOL_DATA_ROOT.'/ecv'.'/Skill/';
+				if (dol_mkdir($upload_dir) >= 0) {
+					$destfull = $upload_dir.$iconname;	// fixed directory + sanitised file name
+					// The icon directory is shared by all skills and entities: an existing file is replaced only when
+					// it is the icon of this skill and no other skill uses the same file name.
+					if (basename($oldicon) === $iconname && is_file($destfull) && cvCountOtherSkillIconUsers($db, $iconname, $id) === 0) {
+						unlink($destfull);
+					}
+					$resupload = dol_move_uploaded_file($_FILES['icon']['tmp_name'], $destfull, 0, 0, $_FILES['icon']['error'], 0);
+					if (!is_string($resupload) && $resupload > 0) {
+						$Skill->update($id, array('icon' => $iconname));
+						$oldfile = $upload_dir.basename($oldicon);
+						if ($oldicon !== '' && basename($oldicon) !== $iconname && is_file($oldfile) && cvCountOtherSkillIconUsers($db, $oldicon, $id) === 0) {
+							unlink($oldfile);	// previous icon file, inside the skill directory only
+						}
+					}
+				}
+			}
+		}
 
-
-        header('Location: ./card.php?id='.$id);
-        exit;
-    } 
-    else {
-        header('Location: ./card.php?id='. $id .'&update=0');
-        exit;
-    }
+		header('Location: ./card.php?id='.(int) $id);
+		exit;
+	}
+	else {
+		setEventMessages($langs->trans('Error'), $Skill->errors, 'errors');
+		header('Location: ./card.php?id='.(int) $id.'&action=edit&page='.$page);
+		exit;
+	}
 }
 if($action == "edit"){
 
-    print '<form method="post" action="'.$_SERVER["PHP_SELF"].'" enctype="multipart/form-data" class="competcecv">';
-    
-    $Skill->fetchAll('','',0,0,' and rowid = '.$id);
-    $item = $Skill->rows[0];
+	print '<form method="post" action="'.dol_escape_htmltag($_SERVER["PHP_SELF"]).'" enctype="multipart/form-data" class="competcecv"><input type="hidden" name="token" value="'.newToken().'">';
 
-    print '<input type="hidden" name="action" value="update" />';
-    print '<input type="hidden" name="id" value="'.$id.'" />';
-    print '<input type="hidden" name="page" value="'.$page.'" />';
-    print '<input type="hidden" name="entity" value="'.$item->entity.'" />';
+	$Skill->fetchAll('','',0,0,' and rowid = '.(int) $id);
+	if (!is_object($Skill->rows[0])) {	// unknown id (or row of another entity): no form
+		print '<div class="error">'.$langs->trans('Error').'</div>';
+		return;
+	}
+	$item = $Skill->rows[0];
+
+	print '<input type="hidden" name="action" value="update" />';
+	print '<input type="hidden" name="id" value="'.(int) $id.'" />';
+	print '<input type="hidden" name="page" value="'.(int) $page.'" />';
+	print '<input type="hidden" name="entity" value="'.(int) $item->entity.'" />';
 
 
-    print '<table class="border" width="100%">';
-    print '<tbody>';
-    print '<tr>';
-        print '<td class="titlefieldcreate">'.$langs->trans('ecv_competence').'</td>';
-        print '<td><input type="text" class="" id="name" name="name" required value="'.$item->name.'"  autocomplete="off"/>';
-    print '</td>';
-    print '</tr>';
-    print '<tr>';
-        print '<td >'.$langs->trans('ecv_icon_competence').'</td>';
-        print '<td>';
-            print '<div id="wrapper"> <ul style="list-style: none;">';
-                if($item->icon){
-                    print '<li>';
-                        $minifile = getImageFileNameForSize($item->icon, '');  
-                        // $dt_files = getAdvancedPreviewUrl('ecv', 'Skill/'.$item->rowid.'/'.$minifile, 1, '&entity='.(!empty($object->entity)?$object->entity:$conf->entity));
-                        $dt_files = getAdvancedPreviewUrl('ecv', 'Skill/'.$minifile, 1, '&entity='.(!empty($item->entity)?$item->entity:$conf->entity));
+	print '<table class="border" width="100%">';
+	print '<tbody>';
+	print '<tr>';
+	print '<td class="titlefieldcreate">'.$langs->trans('ecv_competence').'</td>';
+	print '<td><input type="text" class="" id="name" name="name" required value="'.dol_escape_htmltag($item->name).'"  autocomplete="off"/>';
+	print '</td>';
+	print '</tr>';
+	print '<tr>';
+		print '<td >'.$langs->trans('ecv_icon_competence').'</td>';
+		print '<td>';
+		print '<div id="wrapper"> <ul style="list-style: none;">';
+		if (!empty($item->icon)) {
+			$minifile = basename((string) $item->icon);
+			// getAdvancedPreviewUrl() returns an empty array when the file type is not allowed for preview
+			$dt_files = getAdvancedPreviewUrl('ecv', 'Skill/'.$minifile, 1, '&entity='.(int) $conf->entity);
+			if (is_array($dt_files) && !empty($dt_files['url'])) {
+				print '<li>';
+				print ' <a href="'.dol_escape_htmltag($dt_files['url']).'" class="'.dol_escape_htmltag($dt_files['css']).'" target="'.dol_escape_htmltag($dt_files['target']).'" mime="'.dol_escape_htmltag($dt_files['mime']).'">' ;
+				print '<img class="photo" title="'.dol_escape_htmltag($minifile).'" alt="Fichier binaire" src="'.dol_escape_htmltag($dt_files['url']).'" border="0" name="image" >';
+				print '</a> ';
+				print '</li>';
+			}
+		}
+		print '</ul></div>';
+		print '<input type="file" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp,image/svg+xml,image/x-icon" class="icon" id="icon" name="icon"  autocomplete="off"/>';
+	print '</td>';
+	print '</tr>';
 
-                        print ' <a href="'.$dt_files['url'].'" class="'.$dt_files['css'].'" target="'.$dt_files['target'].'" mime="'.$dt_files['mime'].'">' ;
-                            print '<img class="photo" title="'.$minifile.'" alt="Fichier binaire" src="'.$dt_files['url'].'" border="0" name="image" >';
-                        print '</a> ';
-                    print '</li>';
-                }
-            print '</ul></div>';
-             print '<input type="file" accept="image/*" class="icon" id="icon" name="icon"  autocomplete="off"/>';
-        print '</td>';
-    print '</tr>';
-   
-    print '</tbody>';
-    print '</table>';
+	print '</tbody>';
+	print '</table>';
 
-    // Actions
-    print '<table class="" width="100%">';
-    print '<tr>';
-        print '<td colspan="2" >';
-        print '<br>';
-        print '<input type="submit" value="'.$langs->trans('Validate').'" name="bouton" class="butAction" />';
-        print '<a href="./card.php?id='.$id.'" class="butAction">'.$langs->trans('Cancel').'</a>';
-        print '</td>';
-    print '</tr>';
-    print '</table>';
+	// Actions
+	print '<table class="" width="100%">';
+	print '<tr>';
+		print '<td colspan="2" >';
+		print '<br>';
+		print '<input type="submit" value="'.$langs->trans('Validate').'" name="bouton" class="butAction" />';
+		print '<a href="./card.php?id='.(int) $id.'" class="butAction">'.$langs->trans('Cancel').'</a>';
+		print '</td>';
+	print '</tr>';
+	print '</table>';
 
-    print '<div id="lightbox" style="display:none;"><p>X</p><div id="content"><img src="" /></div></div>';
-    print '</form>';
-    
-    ?>
+	print '<div id="lightbox" style="display:none;"><p>X</p><div id="content"><img src="" /></div></div>';
+	print '</form>';
 
-    <?php
+	?>
+
+	<?php
 }
 
 ?>

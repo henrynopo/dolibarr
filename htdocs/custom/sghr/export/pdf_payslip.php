@@ -16,33 +16,39 @@ if (!$res && file_exists("../../../../main.inc.php")){ $res = @include '../../..
 if (!$res) die('Cannot load main.inc.php');
 
 dol_include_once('sghr/core/modules/sgpayroll/pdf/pdf_payslip_sgpayroll.class.php');
+dol_include_once('sghr/lib/sghr.lib.php');
 
 if (!isModEnabled("sghr")) accessforbidden();
+// Internal users only: an external third-party contact must never reach payroll data
+if (empty($user->id) || $user->socid > 0) accessforbidden();
 
 $id   = GETPOST('id', 'int');
-$mode = GETPOST('mode', 'aZ') ?: 'download'; // download | inline
+// This endpoint only streams to the browser: 'save' (writing a file) is reserved for
+// internal generate(..., 'save', $path) calls and must never be reachable by URL.
+$mode = GETPOST('mode', 'aZ');
+if (!in_array($mode, array('download', 'inline'), true)) $mode = 'download';
 
-// Permission: own payslip OR HR
-$gen = new pdf_payslip_sgpayroll($db);
+// A missing / malformed id must never reach the generator.
+if ($id <= 0) accessforbidden();
 
-// Load line to check owner
-$checkSql = "SELECT fk_user, status FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line WHERE rowid=".(int)$id." AND entity=".(int)$conf->entity;
+// Load line to check owner AND status in a single query (entity-filtered).
+$checkSql = "SELECT fk_user, status FROM ".MAIN_DB_PREFIX."sgpayroll_payroll_line";
+$checkSql .= " WHERE rowid = ".(int) $id." AND entity = ".(int) $conf->entity;
 $checkRes = $db->query($checkSql);
-$owner    = ($checkRes && $db->num_rows($checkRes) > 0) ? (int)$db->fetch_object($checkRes)->fk_user : 0;
+$checkObj = ($checkRes && $db->num_rows($checkRes) > 0) ? $db->fetch_object($checkRes) : null;
+if ($checkRes) $db->free($checkRes);
 
-$isSelf   = ($owner === (int)$user->id);
-$hasHrRight = $user->hasRight('sghr', 'payroll', 'create')
-           || $user->hasRight('sghr', 'payroll', 'approve');
-$canView  = $isSelf || $hasHrRight;
+$owner     = $checkObj ? (int) $checkObj->fk_user : 0;
+$lineStatus = $checkObj ? (string) $checkObj->status : '';
 
-if (!$canView) accessforbidden();
+// 3-level scope (本人 / 下属 / 全部) + status rule. Self-service is NEVER implicit: a user
+// holding no sghr payroll right gets nothing. A line still in 'draft' is HR work in
+// progress: only company-wide payroll viewers and whoever may edit/approve this owner's
+// payroll may open it. A plain employee only ever gets finalised (approved / paid)
+// payslips — including their own.
+if ($owner <= 0 || !sghr_can_view_payroll_line($db, $user, $owner, $lineStatus)) accessforbidden();
 
-// Owners without HR rights may only download finalised payslips (not drafts)
-if ($isSelf && !$user->admin && !$hasHrRight) {
-	$statusRes = $db->query($checkSql);
-	$lineStatus = ($statusRes && $db->num_rows($statusRes) > 0) ? (string)$db->fetch_object($statusRes)->status : '';
-	if ($lineStatus === 'draft') accessforbidden();
-}
+$gen = new pdf_payslip_sgpayroll($db);
 
 // Clear any existing output buffers to prevent corruption
 while (ob_get_level()) {

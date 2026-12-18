@@ -5,6 +5,15 @@ if (! $res && file_exists("../../../../main.inc.php")) $res=@include("../../../.
 if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../../../../main.inc.php"); // sghr deeper
 if (! $res && file_exists("../main.inc.php")) $res=@include("../main.inc.php");       // For root directory
 if (! $res && file_exists("../../main.inc.php")) $res=@include("../../main.inc.php"); // For "custom" 
+if (! $res) { die("Include of main fails"); }
+
+// Entry gate: module enabled, internal user with the recruitment read right, before any data is read
+if (!isModEnabled('sghr') || empty($user->id) || $user->socid > 0) accessforbidden();
+if (!$user->admin && !$user->hasRight('sghr', 'rec', 'read')) accessforbidden();
+
+// Sort field allow-list (real columns of the JobPosition table)
+$jobposition_sortfields = array('rowid', 'label', 'status', 'lieu', 'email', 'date', 'Department', 'nb_nouveauemploye', 'responsable_RH', 'responsable_recrutement');
+
 require_once DOL_DOCUMENT_ROOT.'/core/lib/admin.lib.php';
 require_once DOL_DOCUMENT_ROOT.'/core/lib/files.lib.php';
 
@@ -15,6 +24,7 @@ dol_include_once('/core/class/html.form.class.php');
 
 
 $langs->load('recruitment@sghr');
+$langs->load('sghr@sghr');
 
 $modname = $langs->trans("JobPosition");
 $Candidate  = new Candidate($db);
@@ -24,8 +34,8 @@ $postes2  	   = new JobPosition($db);
 $form          = new Form($db);
 
 $var 				= true;
-$sortfield 			= GETPOST('sortfield', 'aZ09comma') ?: "rowid";
-$sortorder 			= GETPOST('sortorder', 'aZ09comma') ?: "DESC";
+$sortfield 			= in_array(GETPOST('sortfield', 'aZ09comma'), $jobposition_sortfields, true) ? GETPOST('sortfield', 'aZ09comma') : "rowid";
+$sortorder 			= preg_match('/^(asc|desc)$/i', GETPOST('sortorder', 'aZ09comma')) ? strtoupper(GETPOST('sortorder', 'aZ09comma')) : "DESC";
 $id 				= GETPOST('id', 'int');
 $action   			= GETPOST('action', 'aZ09');
 $id_recrutement 	= '';
@@ -33,7 +43,8 @@ $id_recrutement 	= '';
 $objdocs  = new JobPosition($db);
 $modtxt = 'recrutement';
 global $dolibarr_main_data_root;
-if (!dolibarr_get_const($db, strtoupper($modtxt).'_CHANGEPATHDOCS',0)){
+// Legacy data-directory migration: administrators only (it moves files and changes a global constant)
+if (!empty($user->admin) && !dolibarr_get_const($db, strtoupper($modtxt).'_CHANGEPATHDOCS',0)){
 	$source = dol_buildpath('/uploads/'.$modtxt);
 	if(@is_dir($source)){
 		$docdir = $dolibarr_main_data_root.'/'.$modtxt;
@@ -49,33 +60,31 @@ if (!dolibarr_get_const($db, strtoupper($modtxt).'_CHANGEPATHDOCS',0)){
 	}
 }
 
-if (!$user->rights->sghr->rec->read) {
-	accessforbidden();
-}
+// (rights are checked by the entry gate at the top of this page)
 
-$JobPosition->upgradeModuleRecrut();
+if (!empty($user->admin)) { $JobPosition->upgradeModuleRecrut(); }   // retired upgrade hook: administrators only
 
 // $srch_rowid 		= GETPOST('srch_rowid');
-$srch_label 		= GETPOST('srch_label');
-$srch_status    = GETPOST('srch_status');
-$srch_departement = GETPOST('srch_departement');
-$srch_nb_nouveauemploye     = GETPOST('srch_nb_nouveauemploye');
-$srch_date = GETPOST('srch_date');
+$srch_label 		= GETPOST('srch_label', 'restricthtml');
+$srch_status    = GETPOST('srch_status', 'restricthtml');
+$srch_departement = GETPOST('srch_departement', 'int');
+$srch_nb_nouveauemploye     = GETPOST('srch_nb_nouveauemploye', 'int');
+$srch_date = GETPOST('srch_date', 'restricthtml');
 $date = '';
 if (!empty($srch_date)) {
     $dateparts = explode('/', $srch_date);
-    if (count($dateparts) == 3) $date = $dateparts[2].'-'.$dateparts[1].'-'.$dateparts[0];
+    if (count($dateparts) == 3) $date = sprintf('%04d-%02d-%02d', (int) $dateparts[2], (int) $dateparts[1], (int) $dateparts[0]);
 }
 
 
 $filter = '';
-$filter .= (!empty($srch_label)) ? " AND label like '%".addslashes($srch_label)."%'" : "";
+$filter .= (!empty($srch_label)) ? " AND label like '%".$db->escape($srch_label)."%'" : "";
 
-$filter .= (!empty($srch_departement)) ? " AND Department = ".$srch_departement."" : "";
+$filter .= (!empty($srch_departement)) ? " AND Department = ".(int) $srch_departement : "";
 
-$filter .= (!empty($srch_nb_nouveauemploye)) ? " AND nb_nouveauemploye =".$srch_nb_nouveauemploye."" : "";
+$filter .= (!empty($srch_nb_nouveauemploye)) ? " AND nb_nouveauemploye = ".(int) $srch_nb_nouveauemploye : "";
 
-$filter .= (!empty($srch_status)) ? " AND status like '%".$srch_status."%'" : "";
+$filter .= (!empty($srch_status)) ? " AND status like '%".$db->escape($srch_status)."%'" : "";
 
 $filter .= (!empty($srch_date)) ? " AND CAST(date as date) =  '".$date."'" : "";
 
@@ -108,7 +117,7 @@ llxHeader(array(), $modname,'','','','',$morejs,0,0);
 
 	$nbrtotalnofiltr = $postes2->fetchAll();
 	$nbrtotal = $JobPosition->fetchAll($sortorder, $sortfield, $limit, $offset, $filter);
-	print_barre_liste($modname, $page, $_SERVER["PHP_SELF"], "", $sortfield, $sortorder, "", $nbrtotal, $nbrtotalnofiltr);
+	print_barre_liste($modname, $page, dol_escape_htmltag($_SERVER["PHP_SELF"]), "", $sortfield, $sortorder, "", $nbrtotal, $nbrtotalnofiltr);
 	$arr_count=[0=>0,1=>0,2=>0];
 	for ($i=0; $i <count($JobPosition->rows) ; $i++) { 
 		$item=$JobPosition->rows[$i];
@@ -147,41 +156,55 @@ print '<div class="div_h posterecrutement">';
 	print '</div>';
 
 	print '<div style="float: right; margin-bottom: 8px; width:20%">';
-		print '<a href="card.php?action=add" class="butAction" style="float:right" >'.$langs->trans("Add").'</a><br>';
+		if ($user->admin || $user->hasRight('sghr', 'rec', 'write')) {
+			print '<a href="card.php?action=add" class="butAction" style="float:right" >'.$langs->trans("Add").'</a><br>';
+		}
 	print '</div>';
 print '</div>';
 
 
+// Departments of the listed rows, loaded in one query (no query inside the listing loop)
+$departmentLabels = array();
+$departmentIds = array();
+for ($i = 0; $i < count($JobPosition->rows); $i++) {
+	if ((int) $JobPosition->rows[$i]->Department > 0) $departmentIds[(int) $JobPosition->rows[$i]->Department] = (int) $JobPosition->rows[$i]->Department;
+}
+if (count($departmentIds)) {
+	$resqlDepartments = $db->query("SELECT rowid, label FROM ".MAIN_DB_PREFIX."departements WHERE entity = ".(int) $conf->entity." AND rowid IN (".implode(',', $departmentIds).")");
+	while ($resqlDepartments && $objDepartment = $db->fetch_object($resqlDepartments)) $departmentLabels[(int) $objDepartment->rowid] = $objDepartment->label;
+	if ($resqlDepartments) $db->free($resqlDepartments);
+}
+
 print '<div class="list recrutmodule">';
-	print '<form method="get" action="'.$_SERVER["PHP_SELF"].'" class="posterecrutement">'."\n";
-		print '<input name="pagem" type="hidden" value="'.$page.'">';
-		print '<input name="offsetm" type="hidden" value="'.$offset.'">';
-		print '<input name="limitm" type="hidden" value="'.$limit.'">';
-		print '<input name="filterm" type="hidden" value="'.$filter.'">';
+	print '<form method="get" action="'.dol_escape_htmltag($_SERVER["PHP_SELF"]).'" class="posterecrutement">'."\n";
+		print '<input name="pagem" type="hidden" value="'.(int) $page.'">';
+		print '<input name="offsetm" type="hidden" value="'.(int) $offset.'">';
+		print '<input name="limitm" type="hidden" value="'.(int) $limit.'">';
+		print '<input name="filterm" type="hidden" value="'.dol_escape_htmltag($filter).'">';
 		print '<input name="id_cv" type="hidden" value="'.$id_recrutement.'">';
 
 		print '<table id="table-1" class="noborder tablerecrutement" style="width: 100%;" >';
 			print '<thead>';
 				print '<tr class="liste_titre">';
-					print_liste_field_titre($langs->trans("PosteOccupe"),$_SERVER["PHP_SELF"], "label", '', '', 'align="left"', $sortfield, $sortorder);
-					print_liste_field_titre($langs->trans("Department"),$_SERVER["PHP_SELF"], "Department", '', '', 'align="left"', $sortfield, $sortorder);
-					print_liste_field_titre($langs->trans("nb_nouveauemploye"),$_SERVER["PHP_SELF"], "nb_nouveauemploye", '', '', 'align="left"', $sortfield, $sortorder);
-					print_liste_field_titre($langs->trans("date_pr_empbouche"),$_SERVER["PHP_SELF"], "date", '', '', 'align="left"', $sortfield, $sortorder);
-					// print_liste_field_titre($langs->trans("Status"),$_SERVER["PHP_SELF"], "status", '', '', 'align="left"', $sortfield, $sortorder);
-					print_liste_field_titre($langs->trans("Status"),$_SERVER["PHP_SELF"], "status", '', '', 'align="left"', $sortfield, $sortorder);
+					print_liste_field_titre($langs->trans("PosteOccupe"),dol_escape_htmltag($_SERVER["PHP_SELF"]), "label", '', '', 'align="left"', $sortfield, $sortorder);
+					print_liste_field_titre($langs->trans("Department"),dol_escape_htmltag($_SERVER["PHP_SELF"]), "Department", '', '', 'align="left"', $sortfield, $sortorder);
+					print_liste_field_titre($langs->trans("nb_nouveauemploye"),dol_escape_htmltag($_SERVER["PHP_SELF"]), "nb_nouveauemploye", '', '', 'align="left"', $sortfield, $sortorder);
+					print_liste_field_titre($langs->trans("date_pr_empbouche"),dol_escape_htmltag($_SERVER["PHP_SELF"]), "date", '', '', 'align="left"', $sortfield, $sortorder);
+					// print_liste_field_titre($langs->trans("Status"),dol_escape_htmltag($_SERVER["PHP_SELF"]), "status", '', '', 'align="left"', $sortfield, $sortorder);
+					print_liste_field_titre($langs->trans("Status"),dol_escape_htmltag($_SERVER["PHP_SELF"]), "status", '', '', 'align="left"', $sortfield, $sortorder);
 					print '<th align="left"></th>';
 				print '</tr>';
 
 				print '<tr class="liste_titre nc_filtrage_tr">';
 
-					print '<td align="left"><input style="width: 96%;" class="" type="text" class="" id="srch_label" name="srch_label" value="'.$srch_label.'"/></td>';
+					print '<td align="left"><input style="width: 96%;" class="" type="text" class="" id="srch_label" name="srch_label" value="'.dol_escape_htmltag($srch_label).'"/></td>';
 
 					print '<td align="left">'.$JobPosition->select_departement($srch_departement,'srch_departement',1,"rowid","login").'</td>';
 
-					print '<td align="left"><input style="max-width: 129px;" class="" type="number" class="" id="srch_nb_nouveauemploye" name="srch_nb_nouveauemploye" value="'.$srch_nb_nouveauemploye.'" min="0" /></td>';
+					print '<td align="left"><input style="max-width: 129px;" class="" type="number" class="" id="srch_nb_nouveauemploye" name="srch_nb_nouveauemploye" value="'.(int) $srch_nb_nouveauemploye.'" min="0" /></td>';
 
 					print '<td align="left">';
-						print '<input style="max-width: 129px;" type="text" class="datepickerncon" id="srch_date" name="srch_date" value="'.$srch_date.'" autocomplete="off" />';
+						print '<input style="max-width: 129px;" type="text" class="datepickerncon" id="srch_date" name="srch_date" value="'.dol_escape_htmltag($srch_date).'" autocomplete="off" />';
 					print '</td>';
 
 					print '<td align="left">';
@@ -211,19 +234,22 @@ print '<div class="list recrutmodule">';
 						$item = $JobPosition->rows[$i];
 
 				    	$Department = new departements($db);
-				    	$Department->fetch($item->Department);
+				    	// looked up in the array loaded before the loop (no query inside the listing loop)
+				    	$Department->rowid = (int) $item->Department;
+				    	$Department->label = isset($departmentLabels[(int) $item->Department]) ? $departmentLabels[(int) $item->Department] : '';
 
 						print '<tr '.$bc[$var].' >';
 				    		print '<td align="left" >'; 
-								$JobPosition->fetch($item->rowid);
+								// getNomUrl() only needs id/rowid/label: taken from the row already loaded by fetchAll() (no second query)
+								$JobPosition->id = (int) $item->rowid; $JobPosition->rowid = (int) $item->rowid; $JobPosition->label = $item->label;
 								print $JobPosition->getNomUrl(1);
 				    		print '</td>';
 				    		print '<td align="left" style="">';
 				    			print '<a href="'.dol_buildpath('/sghr/recruitment/departments/card.php?id='.$Department->rowid,2).'" >';
-					    			print $Department->label;
+					    			print dol_escape_htmltag($Department->label);
 					    		print '</a>';
 				    		print '</td>';
-				    		print '<td align="left" style="">'.$item->nb_nouveauemploye.'</td>';
+				    		print '<td align="left" style="">'.((int) $item->nb_nouveauemploye).'</td>';
 				    		print '<td align="left">';
 								if($item->date){
 									$date=explode('-', $item->date);
@@ -266,6 +292,16 @@ print '</div>';
 print ' <div class="board" style="width:100% !important; display:none">';
 	$JobPosition->fetchAll($sortorder, $sortfield, $limit, $offset);
 	$nb=count($JobPosition->rows);
+
+	// Candidate count per listed job, loaded in one query (no query inside the loop)
+	$candidateCounts = array();
+	$boardJobIds = array();
+	for ($i = 0; $i < $nb; $i++) $boardJobIds[(int) $JobPosition->rows[$i]->rowid] = (int) $JobPosition->rows[$i]->rowid;
+	if (count($boardJobIds)) {
+		$resqlCandidateCounts = $db->query("SELECT poste, COUNT(*) AS nb FROM ".MAIN_DB_PREFIX."Candidate WHERE entity = ".(int) $conf->entity." AND refuse = 0 AND poste IN (".implode(',', $boardJobIds).") GROUP BY poste");
+		while ($resqlCandidateCounts && $objCandidateCount = $db->fetch_object($resqlCandidateCounts)) $candidateCounts[(int) $objCandidateCount->poste] = (int) $objCandidateCount->nb;
+		if ($resqlCandidateCounts) $db->free($resqlCandidateCounts);
+	}
 	for ($i=0; $i < $nb; $i++) { 
 		$item=$JobPosition->rows[$i];
 	   	print ' <div class="board-column todo" style="width:100% !important">';
@@ -275,20 +311,20 @@ print ' <div class="board" style="width:100% !important; display:none">';
 			       	print ' <div class="board-item" >';
 			       		print ' <div class="board-item-content" style="margin:0 20px 20px">';
 			       			print '<div class="item-content">';
-				       			print '<div > <span>'.$item->label.'</span> <a href="./card.php?id='.$item->id.'&action=edit"><img align="right" src="'.DOL_MAIN_URL_ROOT.'/theme/md/img/edit.png"></a> <br><br></div>';
+				       			print '<div > <span>'.dol_escape_htmltag($item->label).'</span> <a href="./card.php?id='.(int) $item->id.'&action=edit"><img align="right" src="'.DOL_MAIN_URL_ROOT.'/theme/md/img/edit.png"></a> <br><br></div>';
 				       			if($item->status == "Recrutementencours"){
-				       				print '<div > <a href="'.dol_buildpath('/sghr/recruitment/candidates/candidature.php?id_poste='.$item->id,2).'" class="button" ><b>'.$langs->trans("Candidate").'</b></a> </div>';
+				       				print '<div > <a href="'.dol_buildpath('/sghr/recruitment/candidates/candidature.php?id_poste='.(int) $item->id,2).'" class="button" ><b>'.$langs->trans("Candidate").'</b></a> </div>';
 				       			}
 				       			if($item->status == "Recrutementarrete"){
-				       				print '<a class="button" style="background-color:#00A09D !important;color:white !important;  " data-id="'.$item->rowid.'" id="lancer" >'.$langs->trans('lancer').'</a>';
+				       				print '<a class="button" style="background-color:#00A09D !important;color:white !important;  " data-id="'.(int) $item->rowid.'" id="lancer" >'.$langs->trans('lancer').'</a>';
 				       			}
 
 			       			print '</div>';
 			       			print '<div class="bottom">';
-			       				print '<div style="float:left"> <a href="./cv/index.php?poste='.$item->id.'"> <img src="'.DOL_MAIN_URL_ROOT.'/theme/eldy/img/object_dir.png"></a></div>';
+			       				print '<div style="float:left"> <a href="./cv/index.php?poste='.(int) $item->id.'"> <img src="'.DOL_MAIN_URL_ROOT.'/theme/eldy/img/object_dir.png"></a></div>';
 
-			       				$Candidate->fetchAll('','',0,0,' AND poste ='.$item->rowid.' AND refuse = 0');
-								$nb_candidature=count($Candidate->rows);
+			       				$nb_candidature = isset($candidateCounts[(int) $item->rowid]) ? $candidateCounts[(int) $item->rowid] : 0;
+								// candidate count: loaded once before the loop
 			       				print '<div style="text-align:right;"><span style="font-size:14px;">'.$nb_candidature.' '.$langs->trans("employe_recrute").'</span></div>';
 			       			print '</div>';
 			       		print '</div>';
@@ -316,7 +352,7 @@ print '</div>';
 		$('#lancer').click(function(){
             $id=$('#lancer').data('id');
             $.ajax({
-                data:{'poste':$id,},
+                data:{token:'<?php echo currentToken(); ?>','poste':$id,},
                 url:"<?php echo dol_buildpath('/sghr/recruitment/candidates/info_contact.php?action_=lancer',2) ?>",
                 type:'POST',
                 success:function($data){

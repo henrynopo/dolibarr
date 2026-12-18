@@ -1,19 +1,21 @@
 <?php
+// Fragment of a card page (included after its gate): never a direct entry point
+if (!isset($GLOBALS['db']) || !is_object($GLOBALS['db'])) die('Forbidden');
 
 if ($action == 'update' && $request_method === 'POST') {
 
-    $page  = GETPOST('page');
+    $page  = (int) GETPOST('page', 'int');
 
     // $d1 = GETPOST('debut');
     // $f1 = GETPOST('fin');
-    $id=GETPOST('id');
+    $id = (int) GETPOST('id', 'int');
   
-    $etape = GETPOST('etape');
-    $entity = GETPOST('entity') ? GETPOST('entity') : $conf->entity;;
+    $label = GETPOST('label', 'alpha');	// free-text field (text input), not an id: must not be cast to int
+    $entity = (int) $conf->entity; // never taken from the request (multicompany isolation)
    
 
     $data = array(
-        'etape'         =>  addslashes($etape),
+        'label'         =>  $label, // llx_Tag (class Tag) has no "etape" column: the label edited in the form is stored in "label"
     );
 
     $isvalid = $etiquette->update($id, $data);
@@ -34,19 +36,19 @@ if ($action == 'update' && $request_method === 'POST') {
 
 if($action == "edit"){
 
-    print '<form method="post" action="'.$_SERVER["PHP_SELF"].'" enctype="multipart/form-data" >';
+    print '<form method="post" action="'.dol_escape_htmltag($_SERVER["PHP_SELF"]).'" enctype="multipart/form-data" ><input type="hidden" name="token" value="'.newToken().'">';
 
     $etiquette->fetch($id);
     $item = $etiquette;
     print '<input type="hidden" name="action" value="update" />';
-    print '<input type="hidden" name="id" value="'.$id.'" />';
-    print '<input type="hidden" name="page" value="'.$page.'" />';
-    print '<input type="hidden" name="entity" value="'.$item->entity.'" />';
+    print '<input type="hidden" name="id" value="'.(int) $id.'" />';
+    print '<input type="hidden" name="page" value="'.(int) $page.'" />';
+    print '<input type="hidden" name="entity" value="'.(int) $item->entity.'" />';
     print '<table class="border nc_table_" width="100%">';
         print '<tbody>';
             print '<tr>';
                 print '<td >'.$langs->trans('etape').'</td>';
-                print '<td ><input type="text" class="" id="etape" value="'.$item->etape.'" style="padding:8px 0px 8px 8px; width:100%" name="etape"  autocomplete="off"/>';
+                print '<td ><input type="text" class="" id="label" value="'.dol_escape_htmltag($item->label).'" style="padding:8px 0px 8px 8px; width:100%" name="label"  autocomplete="off"/>';
                 print '</td>';
             print '</tr>';
 
@@ -61,7 +63,7 @@ if($action == "edit"){
         print '<td colspan="2" >';
             print '<br>';
             print '<input type="submit" value="'.$langs->trans('Validate').'" style="" name="bouton" class="butAction" />';
-            print '<a href="./index.php?page='.$page.'" class="butAction">'.$langs->trans('Cancel').'</a>';
+            print '<a href="./index.php?page='.(int) $page.'" class="butAction">'.$langs->trans('Cancel').'</a>';
         print '</td>';
     print '</tr>';
     print '</table>';

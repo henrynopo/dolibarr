@@ -1,43 +1,46 @@
 <?php
+// Fragment of a card page (included after its gate): never a direct entry point
+if (!isset($GLOBALS['db']) || !is_object($GLOBALS['db'])) die('Forbidden');
 
     if ($action == 'create' && $request_method === 'POST') {
 
 
-        $label = GETPOST('label');
-        $gestionnaire = GETPOST('gestionnaire');
-        $backtopage = GETPOST('backtopage');
+        $label = GETPOST('label', 'alpha');
+        $gestionnaire = (int) GETPOST('gestionnaire', 'int');
+        $backtopage = sghr_local_url(GETPOST('backtopage', 'alpha'), ''); // redirect target kept on this site
         
 
         $insert = array(
-            'label'         =>  addslashes($label),
+            'label'         =>  $label,
             'gestionnaire'          =>  $gestionnaire,
-            'entity'          =>  $conf->entity,
+            'entity'          =>  (int) $conf->entity,
         );
         $avance = $Department->create(1,$insert);
         $Department->fetch($avance);
         // If no SQL error we redirect to the request card
         if ($avance > 0 ) {
             if($backtopage){
-                header('Location:'. $backtopage.'&id_departement='.$avance);
+                header('Location: '. $backtopage.(strpos($backtopage, '?') === false ? '?' : '&').'id_departement='.(int) $avance);
             }else
                 header('Location: ./index.php');
             exit;
         } 
         else {
-            header('Location: card.php?action=request&error=SQL_Create&msg='.$recrutement->error);
+            dol_syslog('recruitment department create failed: '.implode(',', $Department->errors), LOG_ERR);
+            header('Location: card.php?action=request&error=SQL_Create&msg='.urlencode($langs->trans('Error')));
             exit;
         }
     }
 
     if($action == "add"){
-        $id_poste=GETPOST('poste');
-        $backtopage = GETPOST('backtopage');
-        print '<form method="post" action="'.$_SERVER["PHP_SELF"].'" enctype="multipart/form-data" class="card_recdepart">';
+        $id_poste = (int) GETPOST('poste', 'int');
+        $backtopage = sghr_local_url(GETPOST('backtopage', 'alpha'), ''); // redirect target kept on this site
+        print '<form method="post" action="'.dol_escape_htmltag($_SERVER["PHP_SELF"]).'" enctype="multipart/form-data" class="card_recdepart"><input type="hidden" name="token" value="'.newToken().'">';
 
         print '<input type="hidden" name="action" value="create" />';
-        print '<input type="hidden" name="page" value="'.$page.'" />';
+        print '<input type="hidden" name="page" value="'.(int) $page.'" />';
         print '<input type="hidden" name="poste" value="'.$id_poste.'" />';
-        print '<input type="hidden" name="backtopage" value="'.$backtopage.'" />';
+        print '<input type="hidden" name="backtopage" value="'.dol_escape_htmltag($backtopage).'" />';
         print '<table class="border nc_table_" width="100%">';
             print '<tbody>';
 
@@ -63,7 +66,7 @@
                 print '<td colspan="2" >';
                 print '<br>';
                 print '<input type="submit" value="'.$langs->trans('Validate').'" name="bouton" class="butAction" />';
-                print '<a href="./index.php?page='.$page.'" class="butAction" onClick="javascript:history.go(-1)">'.$langs->trans('Cancel').'</a>';
+                print '<a href="./index.php?page='.(int) $page.'" class="butAction" onClick="javascript:history.go(-1)">'.$langs->trans('Cancel').'</a>';
             print '</tr>';
             print '</table>';
 

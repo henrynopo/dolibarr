@@ -1,14 +1,16 @@
 <?php
+// Fragment of a card page (included after its gate): never a direct entry point
+if (!isset($GLOBALS['db']) || !is_object($GLOBALS['db'])) die('Forbidden');
 
-if ($action == 'confirm_delete' && GETPOST('confirm') == 'yes' ) {
+if ($action == 'confirm_delete' && GETPOST('confirm', 'aZ09') == 'yes' ) {
     
     if (!$id || $id <= 0) {
-        header('Location: ./card.php?action=request&error=dalete_failed&id='.$id);
+        header('Location: ./card.php?action=request&error=dalete_failed&id='.(int) $id);
         exit;
     }
 
-    $page  = GETPOST('page');
-    $id_candidature  = GETPOST('id_candidature');
+    $page  = (int) GETPOST('page', 'int');
+    $id_candidature = (int) GETPOST('id_candidature', 'int');
     $parms='';
     // die($candidature);
     $cv->fetch($id);
@@ -21,16 +23,17 @@ if ($action == 'confirm_delete' && GETPOST('confirm') == 'yes' ) {
 
     if ($error == 1) {
 
-        $upload_dir = $conf->recrutement->dir_output.'/Candidate/'.$id_candidature.'/cv/'.$id.'/'.$cv->fichier;
-        if(file_exists($upload_dir)){
-            unlink($upload_dir);
+        // Seul le fichier rattache a la ligne supprimee est efface, et seulement s'il est confine au repertoire de donnees
+        $delpath = ((string) $cv->fichier !== '') ? recrutement_cv_path($cv->candidature, $id, $cv->fichier) : '';
+        if ($delpath !== '' && is_file($delpath)) {
+            unlink($delpath);
         }
 
-        header('Location: index.php?delete='.$id.''.$parms.'&page='.$page);
+        header('Location: index.php?delete='.(int) $id.'&candidature='.(int) $cv->candidature.'&page='.(int) $page);
         exit;
     }
-    else {      
-        header('Location: card.php?delete=1'.$parms.'&page='.$page);
+    else {
+        header('Location: card.php?delete=1&candidature='.(int) $cv->candidature.'&page='.(int) $page);
         exit;
     }
 }
@@ -46,27 +49,27 @@ if( ($id && empty($action)) || $action == "delete" ){
     // $h++;
     // dol_fiche_head($head,'affichage',"",0,"logo@avancementtravaux");
 
-    $id_candidature=GETPOST('candidature');
+    $id_candidature = (int) GETPOST('candidature', 'int');
 
     $cv->fetch($id);
     $item = $cv;
 
     if($action == "delete"){
-        print $form->formconfirm("card.php?id=".$id."&page=".$page.'candidature='.$item->candidature,$langs->trans('Confirmation') , $langs->trans('msgconfirmdelet'),"confirm_delete", 'index.php?page='.$page.'candidature='.$item->candidature, 0, 1);
+        print $form->formconfirm("card.php?id=".(int) $id."&page=".(int) $page.'&candidature='.(int) $item->candidature, dol_escape_htmltag($langs->trans('Confirmation')) , dol_escape_htmltag($langs->trans('msgconfirmdelet')),"confirm_delete", 'index.php?page='.(int) $page.'&candidature='.(int) $item->candidature, 0, 0); // no ajax: ajax confirmation sends the delete as GET, handler requires POST
     }
 
-    print '<form method="post" action="'.$_SERVER["PHP_SELF"].'"  class="card_cvcandid">';
+    print '<form method="post" action="'.dol_escape_htmltag($_SERVER["PHP_SELF"]).'"  class="card_cvcandid"><input type="hidden" name="token" value="'.newToken().'">';
 
         print '<input type="hidden" name="confirm" itemue="no" id="confirm" />';
-        print '<input type="hidden" name="id" value="'.$id.'" />';
-        print '<input type="hidden" name="id_candidature" value="10" />';
-        print '<input type="hidden" name="page" value="'.$page.'" />';
+        print '<input type="hidden" name="id" value="'.(int) $id.'" />';
+        print '<input type="hidden" name="id_candidature" value="'.(int) $item->candidature.'" />';
+        print '<input type="hidden" name="page" value="'.(int) $page.'" />';
         print '<table class="border" width="100%">';
 
         print '<tbody>';
             print '<tr>';
                 print '<td style="width:20% !important">'.$langs->trans('nom');
-                print '<td style="width:80% !important">'.$item->nom.'</td>';
+                print '<td style="width:80% !important">'.dol_escape_htmltag($item->nom).'</td>';
             print '</tr>';
 
             print '<tr>';
@@ -93,39 +96,39 @@ if( ($id && empty($action)) || $action == "delete" ){
                                         'pptx'  => dol_buildpath('/sghr/recruitment/images/ppt.png',2),
                                         'xls'   => dol_buildpath('/sghr/recruitment/images/xls.png',2),
                                         'xlsx'  => dol_buildpath('/sghr/recruitment/images/xls.png',2),
-                                        'txt'   => dol_buildpath('/sghr/recruitment/images/txt.png',2),
+                                        'txt'   => dol_buildpath('/sghr/recruitment/images/text.png',2),
                                         'sans'  => dol_buildpath('/sghr/recruitment/images/sans.png',2),
                                     ];
 
                                     $ext = explode(".",$item->fichier);
                                     $ext = $ext[count($ext) - 1];
-                                    $minifile = getImageFileNameForSize($item->fichier, '');  
-                                    $dt_files = getAdvancedPreviewUrl('recrutement', '/Candidate/'.$item->candidature.'/cv/'.$item->rowid.'/'.$minifile, 1, '&entity='.(!empty($object->entity)?$object->entity:$conf->entity));
+                                    $minifile = dol_escape_htmltag(getImageFileNameForSize($item->fichier, ''));  
+                                    $dt_files = array('url' => recrutement_cv_url($item, 1), 'css' => 'documentpreview', 'target' => '_blank', 'mime' => '');
                                     if(in_array($ext, ['png','jpeg','jpg','gif','tif'])){
-                                        print ' <a href="'.$dt_files['url'].'" class="'.$dt_files['css'].'" target="'.$dt_files['target'].'" mime="'.$dt_files['mime'].'" title="'.$minifile.'" >' ;
-                                            print '<img class="photo" title="'.$minifile.'" alt="Fichier binaire" src="'.DOL_URL_ROOT.'/viewimage.php?modulepart=recrutement&entity='.(!empty($object->entity)?$object->entity:$conf->entity).'&file=Candidate/'.$id_candidature.'/cv/'.$item->rowid.'/'.$minifile.'&perm=download" border="0" name="image" >';
+                                        print ' <a href="'.$dt_files['url'].'" class="'.$dt_files['css'].'" target="'.$dt_files['target'].'" rel="noopener noreferrer" mime="'.$dt_files['mime'].'" title="'.$minifile.'" >' ;
+                                            print '<img class="photo" title="'.$minifile.'" alt="Fichier binaire" src="'.recrutement_cv_url($item, 1).'" border="0" name="image" >';
                                         print '</a> ';
                                     }
 
                                     elseif($ext == 'pdf'){
-                                        print ' <a href="'.$dt_files['url'].'" class="'.$dt_files['css'].'" mime="'.$dt_files['mime'].'" target="'.$dt_files['target'].'" title="'.$minifile.'" >';
+                                        print ' <a href="'.$dt_files['url'].'" class="'.$dt_files['css'].'" mime="'.$dt_files['mime'].'" target="'.$dt_files['target'].'" rel="noopener noreferrer" title="'.$minifile.'" >';
                                             $src = dol_buildpath('/sghr/recruitment/images/pdf.png',2);
                                             print '<img class="photo" alt="Fichier binaire" src="'.$src.'" border="0" name="image" >';
                                         print '</a>' ;
                                     }elseif(array_key_exists($ext,$array_img)){
-                                        print ' <a href="'.DOL_URL_ROOT.'/document.php?modulepart=recrutement&file=Candidate/'.$item->candidature.'/cv/'.$item->rowid.'/'.$minifile.'" class="'.$dt_files['css'].'" mime="'.$dt_files['mime'].'" target="'.$dt_files['target'].'" title="'.$minifile.'" >';
+                                        print ' <a href="'.recrutement_cv_url($item).'" class="'.$dt_files['css'].'" mime="'.$dt_files['mime'].'" target="'.$dt_files['target'].'" rel="noopener noreferrer" title="'.$minifile.'" >';
                                             $src = $array_img[$ext];
                                             print '<img class="photo" alt="Fichier binaire" src="'.$src.'" border="0" name="image" >';
                                         print '</a>' ;
                                     }else{
                                         $src = $array_img['sans'];
-                                        print ' <a href="'.DOL_URL_ROOT.'/document.php?modulepart=recrutement&file=Candidate/'.$item->candidature.'/cv/'.$item->rowid.'/'.$minifile.'"  title="'.$minifile.'">';
+                                        print ' <a href="'.recrutement_cv_url($item).'"  title="'.$minifile.'">';
                                             print '<img class="photo" alt="Fichier binaire" src="'.$src.'" border="0" name="image" >';
                                         print '</a>' ;
                                     }
 
                                 }elseif($item->type == 'url'){
-                                    print '<a  href="'.$item->fichier.'" target="_blank"  name="action"  ><img alt="Photo" style="height:20px; max-width: 20px;" src="'.dol_buildpath('/sghr/recruitment/img/url.png',2).'" ></a>';
+                                    print '<a  href="'.dol_escape_htmltag(recrutement_safe_url($item->fichier)).'" target="_blank" rel="noopener noreferrer" name="action"  ><img alt="Photo" style="height:20px; max-width: 20px;" src="'.dol_buildpath('/sghr/recruitment/img/url.png',2).'" ></a>';
                                 }
 
                             }
@@ -142,10 +145,10 @@ if( ($id && empty($action)) || $action == "delete" ){
     print '<tr>';
         print '<td colspan="2" >';
             print '<br>';
-            print '<a href="./card.php?id='.$id.'&action=edit&candidature='.$item->candidature.'" class="butAction">'.$langs->trans('Modify').'</a>';
-            print '<a href="./card.php?id='.$id.'&action=delete&candidature='.$item->candidature.'" class="butActionBTNC butActionDelete">'.$langs->trans('Delete').'</a>';
-           
-            print '<a href="./index.php?page='.$page.'&candidature='.$item->candidature.'" class="butAction">'.$langs->trans('Cancel').'</a>';
+            print '<a href="./card.php?id='.(int) $id.'&action=edit&candidature='.(int) $item->candidature.'" class="butAction">'.$langs->trans('Modify').'</a>';
+            print '<a href="./card.php?id='.(int) $id.'&action=delete&candidature='.(int) $item->candidature.'" class="butActionBTNC butActionDelete">'.$langs->trans('Delete').'</a>';
+
+            print '<a href="./index.php?page='.(int) $page.'&candidature='.(int) $item->candidature.'" class="butAction">'.$langs->trans('Cancel').'</a>';
         print '</td>';
     print '</tr>';
     print '</table>';

@@ -1,27 +1,33 @@
 <?php
+// Fragment of a card page (included after its gate): never a direct entry point
+if (!isset($GLOBALS['db']) || !is_object($GLOBALS['db'])) die('Forbidden');
 
 if ($action == 'update' && $request_method === 'POST') {
 
-    $page  = GETPOST('page');
+    $page  = (int) GETPOST('page', 'int');
 
     // $d1 = GETPOST('debut');
     // $f1 = GETPOST('fin');
-    $candidature_id=GETPOST('candidature');
-    $id=GETPOST('id');
+    $candidature_id = (int) GETPOST('candidature', 'int');
+    $id = (int) GETPOST('id', 'int');
     $cv->fetch($id);
-    $nom = GETPOST('nom');
-    $type = GETPOST('type');
+    $nom = GETPOST('nom', 'alpha');
+    $type = GETPOST('type', 'aZ09');
+    if (!in_array($type, array('fichier', 'url'), true)) $type = 'fichier';
     $date =date('Y-m-d');
-    $entity = GETPOST('entity') ? GETPOST('entity') : $conf->entity;
+    // L'entite n'est jamais prise dans la requete: toujours l'entite courante
+    $entity = (int) $conf->entity;
     $url='';
-    if($type == 'url' && GETPOST('url')){
-        $url=GETPOST('url');
+    if($type == 'url' && GETPOST('url', 'alpha')){
+        $url=recrutement_safe_url(GETPOST('url', 'alpha'));
     }
+    // Un CV de type "fichier" conserve le nom du fichier deja stocke (seul l'upload ou la suppression le change)
+    $fichier = ($type == 'url') ? $url : (string) $cv->fichier;
     $data = array(
         'nom'         =>  $nom,
         'type'        =>  $type,
         'date'        =>  $date,
-        'fichier'     =>  $url,
+        'fichier'     =>  $fichier,
         'candidature' =>  $candidature_id,
         'entity' =>  $entity,
     );
@@ -30,77 +36,74 @@ if ($action == 'update' && $request_method === 'POST') {
     // $composantes_new = (GETPOST('composantes_new'));
     // $composantes = (GETPOST('composantes'));
     // $composants_deleted = explode(',', GETPOST('composants_deleted'));
-    $cv_deleted = GETPOST('cv_deleted');
+    // Seul le fichier reellement rattache a cette ligne peut etre supprime (plus de chemin construit depuis la requete)
+    $cv_deleted = GETPOST('cv_deleted', 'alpha');
 
     if ($isvalid > 0) {
 
-         if(!empty($cv_deleted)){
+         if($cv_deleted !== '' && (string) $cv->fichier !== '' && basename((string) $cv->fichier) === $cv_deleted){
 
-        $upload_dir = $conf->recrutement->dir_output.'/Candidate/'.$candidature_id.'/cv/'.$id.'/'.$cv_deleted;
-      
-        if(file_exists($upload_dir)){
-            unlink($upload_dir);
-            $cv->update($id,['fichier'=>'']);
-        }
-       
-    }
-
-        if($_FILES['document']['name']){
-
-            $TFile = $_FILES['document'];
-            $upload_dir = $conf->recrutement->dir_output.'/Candidate/'.$candidature_id.'/cv/'.$id.'/';
-            if (dol_mkdir($upload_dir) >= 0)
-            {
-                if($item->type == 'fichier'){
-                    $upload_dir = $conf->recrutement->dir_output.'/Candidate/'.$candidature_id.'/cv/'.$id.'/'.$cv->fichier;
-                    if(file_exists($upload_dir)){
-                        unlink($upload_dir);
-                        $cv->update($id,['fichier'=>'']);
-                    }
-                }
-                $destfull = $upload_dir.$TFile['name'];
-                $info = pathinfo($destfull);
-                $filname = dol_sanitizeFileName($TFile['name']);
-                $destfull   = $info['dirname'].'/'.$filname;
-
-                $destfull   = dol_string_nohtmltag($destfull);
-
-                $resupload  = dol_move_uploaded_file($TFile['tmp_name'], $destfull, 0, 0, $TFile['error'], 0);
-                $fichiers = ['fichier' => $filname];
-                $result = $cv->update($id,$fichiers);
+            $delpath = recrutement_cv_path($cv->candidature, $id, $cv->fichier);
+            if($delpath !== '' && is_file($delpath)){
+                unlink($delpath);
+                $cv->update($id, array('fichier' => ''));
             }
 
-
-
-                
         }
-        header('Location: ./card.php?id='.$id.'&candidature='.$candidature_id);
+
+        if(!empty($_FILES['document']['name'])){
+
+            $TFile = $_FILES['document'];
+            $filname = recrutement_upload_filename($TFile['name']);
+            if ($filname === '') {
+                setEventMessages($langs->trans('ErrorBadParameters'), null, 'errors');
+            } elseif ($TFile['error'] !== UPLOAD_ERR_OK || !is_uploaded_file($TFile['tmp_name'])) {
+                setEventMessages($langs->trans('ErrorFileSizeTooLarge'), null, 'errors');
+            } else {
+                $upload_dir = sghr_legacy_data_dir('recrutement').'/Candidate/'.(int) $cv->candidature.'/cv/'.(int) $id.'/';
+                if (dol_mkdir($upload_dir) >= 0)
+                {
+                    $destfull = $upload_dir.$filname;
+
+                    $resupload  = dol_move_uploaded_file($TFile['tmp_name'], $destfull, 0, 0, $TFile['error'], 0);
+                    if ($resupload > 0) {
+                        // l'ancien fichier de cette ligne est remplace
+                        $oldpath = ((string) $cv->fichier !== '') ? recrutement_cv_path($cv->candidature, $id, $cv->fichier) : '';
+                        if ($oldpath !== '' && $oldpath !== $destfull && is_file($oldpath)) unlink($oldpath);
+                        $result = $cv->update($id, array('fichier' => $filname));
+                    } else {
+                        setEventMessages($langs->trans('ErrorFailedToSaveFile'), null, 'errors');
+                    }
+                }
+            }
+        }
+        header('Location: ./card.php?id='.(int) $id.'&candidature='.(int) $candidature_id);
         exit;
-    } 
+    }
     else {
-        header('Location: ./card.php?id='. $id .'&update=0');
+        header('Location: ./card.php?id='.(int) $id.'&update=0');
         exit;
     }
 }
-$etat =GETPOST('etat');
+$etat =GETPOST('etat', 'aZ09');
 
 
 if($action == "edit"){
 
-    print '<form method="post" action="'.$_SERVER["PHP_SELF"].'" enctype="multipart/form-data" class="card_cvcandid">';
+    print '<form method="post" action="'.dol_escape_htmltag($_SERVER["PHP_SELF"]).'" enctype="multipart/form-data" class="card_cvcandid"><input type="hidden" name="token" value="'.newToken().'">';
 
     print '<input type="hidden" name="action" value="update" />';
-    print '<input type="hidden" name="id" value="'.$id.'" />';
-    print '<input type="hidden" name="page" value="'.$page.'" />';
-    print '<input type="hidden" name="entity" value="'.$conf->entity.'" />';
-    print '<input type="hidden" name="candidature" value="'.$candidature_id.'" />';
+    print '<input type="hidden" name="id" value="'.(int) $id.'" />';
+    print '<input type="hidden" name="page" value="'.(int) $page.'" />';
+    print '<input type="hidden" name="entity" value="'.(int) $conf->entity.'" />';
+    print '<input type="hidden" name="candidature" value="'.(int) $candidature_id.'" />';
     print '<table class="border nc_table_" width="100%">';
         print '<tbody>';
             $cv->fetch($id);
             $item = $cv;
             print '<tr>';
                 print '<td class="fieldrequired firsttd200px">'.$langs->trans('nom').'</td>';
-                print '<td ><input type="text" class="" id="nom" required value="'.$item->nom.'"  style="padding:8px 0px 8px 8px; width:100%" name="nom"  autocomplete="off"/>';
+                print '<td ><input type="text" class="" id="nom" required value="'.dol_escape_htmltag($item->nom).'"  style="padding:8px 0px 8px 8px; width:100%" name="nom"  autocomplete="off"/>';
                 print '</td>';
             print '</tr>';
 
@@ -117,7 +120,7 @@ if($action == "edit"){
                         $select.= '<option value="fichier" >'.$langs->trans('fiche').'</option>';
                         $select.= '<option value="url">'.$langs->trans('url').'</option>';
                     $select.= '</select>';
-                    $select =str_replace('value="'.$item->type.'"','value="'.$item->type.'" selected',$select);
+                    $select =str_replace('value="'.dol_escape_htmltag($item->type).'"','value="'.dol_escape_htmltag($item->type).'" selected',$select);
                     print $select;
                 print '</td>';
             print '</tr>';
@@ -143,34 +146,36 @@ if($action == "edit"){
                                 'pptx'  => dol_buildpath('/sghr/recruitment/images/ppt.png',2),
                                 'xls'   => dol_buildpath('/sghr/recruitment/images/xls.png',2),
                                 'xlsx'  => dol_buildpath('/sghr/recruitment/images/xls.png',2),
-                                'txt'   => dol_buildpath('/sghr/recruitment/images/txt.png',2),
+                                'txt'   => dol_buildpath('/sghr/recruitment/images/text.png',2),
                                 'sans'  => dol_buildpath('/sghr/recruitment/images/sans.png',2),
                             ];
                             
                             $ext = explode(".",$item->fichier);
                             $ext = $ext[count($ext) - 1];
                             print '<li>';
-                                $minifile = getImageFileNameForSize($item->fichier, '');  
-                                $dt_files = getAdvancedPreviewUrl('recrutement', 'Candidate/'.$item->candidature.'/cv/'.$item->rowid.'/'.$minifile, 1, '&entity='.(!empty($object->entity)?$object->entity:$conf->entity));
+                                $minifile = getImageFileNameForSize($item->fichier, '');
+                                $minifile = dol_escape_htmltag($minifile);
+                                // Telechargement via le point d'entree du module (cv/card.php), le lien core document.php est mort
+                                $dt_files = array('url' => recrutement_cv_url($item, 1), 'css' => 'documentpreview', 'target' => '_blank', 'mime' => '');
                                 if(in_array($ext, ['png','jpeg','jpg','gif','tif'])){
-                                    print ' <a href="'.$dt_files['url'].'" class="'.$dt_files['css'].'" target="'.$dt_files['target'].'" mime="'.$dt_files['mime'].'">' ;
-                                        print '<img class="photo" title="'.$minifile.'" alt="Fichier binaire" src="'.DOL_URL_ROOT.'/viewimage.php?modulepart=recrutement&entity='.(!empty($object->entity)?$object->entity:$conf->entity).'&file=Candidate/'.$item->candidature.'/cv/'.$item->rowid.'/'.$minifile.'&perm=download" border="0" name="image" >';
+                                    print ' <a href="'.$dt_files['url'].'" class="'.$dt_files['css'].'" target="'.$dt_files['target'].'" rel="noopener noreferrer">' ;
+                                        print '<img class="photo" title="'.$minifile.'" alt="Fichier binaire" src="'.recrutement_cv_url($item, 1).'" border="0" name="image" >';
                                     print '</a> ';
                                 }
                                 else{
                                     if(array_key_exists($ext, $array_img)){
                                         $src = $array_img[$ext];
-                                        print ' <a href="'.DOL_URL_ROOT.'/document.php?modulepart=recrutement&file=Candidate/'.$item->candidature.'/cv/'.$item->rowid.'/'.$minifile.'"  title="'.$minifile.'">' ;
+                                        print ' <a href="'.recrutement_cv_url($item).'" title="'.$minifile.'">' ;
                                             print '<img class="photo" alt="Fichier binaire" src="'.$src.'" border="0" name="image" >';
                                         print '</a> ';
                                     }elseif($ext == 'pdf'){
                                         $src_pdf = dol_buildpath('/sghr/recruitment/images/pdf.png',2);
-                                        print ' <a href="'.$dt_files['url'].'" class="'.$dt_files['css'].'" target="'.$dt_files['target'].'" mime="'.$dt_files['mime'].'"  title="'.$minifile.'">' ;
+                                        print ' <a href="'.$dt_files['url'].'" class="'.$dt_files['css'].'" target="'.$dt_files['target'].'" rel="noopener noreferrer" title="'.$minifile.'">' ;
                                             print '<img class="photo" alt="Fichier binaire" src="'.$src_pdf.'" border="0" name="image" >';
                                         print '</a> ';
                                     }else{
                                         $src = $array_img['sans'];
-                                        print ' <a href="'.DOL_URL_ROOT.'/document.php?modulepart=recrutement&file=Candidate/'.$item->candidature.'/cv/'.$item->rowid.'/'.$minifile.'"  title="'.$minifile.'">' ;
+                                        print ' <a href="'.recrutement_cv_url($item).'" title="'.$minifile.'">' ;
                                             print '<img class="photo" alt="Fichier binaire" src="'.$src.'" border="0" name="image" >';
                                         print '</a> ';
                                     }
@@ -184,7 +189,7 @@ if($action == "edit"){
                     }
 
                     // print '<img  src="'.DOL_MAIN_URL_ROOT.'/theme/md/img/edit.png" id="edit">';
-                print '<input type="text" style="'.$stl_url.'" value="'.$item->fichier.'"  name="url" id="url">';
+                print '<input type="text" style="'.$stl_url.'" value="'.dol_escape_htmltag(recrutement_safe_url($item->fichier)).'"  name="url" id="url">';
                 print '<a class="butAction" style="'.$stl_file.'" id="importer" >'.$langs->trans('importer').'</a>';
                 print '<input type="file" name="document" id="fichier" style="display:none;">';
                 print '</td>';
@@ -211,7 +216,7 @@ if($action == "edit"){
             print '<br>';
             print '<a class="butAction" id="validatesumitbutton">'.$langs->trans('Validate').'</a>';
             print '<input type="submit" value="'.$langs->trans('Validate').'" style="display:none" name="bouton" class="butAction inpt_submit" />';
-            print '<a href="./index.php?page='.$page.'&'.$source.'='.$id_general.'&candidature='.$candidature_id.'" class="butAction">'.$langs->trans('Cancel').'</a>';
+            print '<a href="./index.php?page='.(int) $page.'&'.$source.'='.(int) $id_general.'&candidature='.(int) $candidature_id.'" class="butAction">'.$langs->trans('Cancel').'</a>';
         print '</td>';
     print '</tr>';
     print '</table>';

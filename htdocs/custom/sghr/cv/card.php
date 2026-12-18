@@ -6,6 +6,13 @@ if (! $res && file_exists("../../../../main.inc.php")) $res=@include("../../../.
 if (! $res && file_exists("../../../../../main.inc.php")) $res=@include("../../../../../main.inc.php"); // sghr deeper
 if (! $res && file_exists("../main.inc.php")) $res=@include("../main.inc.php");       // For root directory
 if (! $res && file_exists("../../main.inc.php")) $res=@include("../../main.inc.php"); // For "custom" 
+if (! $res) { die('Include of main fails'); }
+
+// Entry gate: module enabled, internal user only, cv read right (checked before any other include).
+if (!isModEnabled('sghr')) accessforbidden();
+if (empty($user->id) || $user->socid > 0) accessforbidden();
+dol_include_once('/sghr/lib/sghr.lib.php');
+if (!$user->admin && !sghr_user_has_right($user, 'cv->read')) accessforbidden();
 
 dol_include_once('/sghr/cv/class/Cv.class.php');
 dol_include_once('/sghr/cv/class/CvSkill.class.php');
@@ -28,6 +35,7 @@ require_once DOL_DOCUMENT_ROOT.'/core/lib/pdf.lib.php';
 require_once DOL_DOCUMENT_ROOT.'/core/class/extrafields.class.php';
 
 $langs->load('cv@sghr');
+$langs->load('sghr@sghr'); // InvalidToken
 
 $modname = $langs->trans("ecv2");
 
@@ -48,24 +56,28 @@ $adherent_cv = new Adherent($db);
 
 // Get parameters
 $request_method = $_SERVER['REQUEST_METHOD'];
-$action         = GETPOST('action', 'alpha');
-$page           = GETPOST('page');
-$id             = (int) ( (!empty($_GET['id'])) ? $_GET['id'] : GETPOST('id') ) ;
+$action         = GETPOST('action', 'aZ09');
+$page           = (int) GETPOST('page', 'int');
+$id             = (int) GETPOST('id', 'int');
 
 $error  = false;
-if (!$user->rights->sghr->cv->read) {
-    accessforbidden();
-}
+// Rights per action: view = cv->read (gate above), add/edit/create/update = cv->write, delete/confirm_* = cv->delete.
+if (in_array($action, array('add', 'edit', 'create', 'update'), true) && !$user->admin && !sghr_user_has_right($user, 'cv->write')) accessforbidden();
+if (in_array($action, array('delete', 'confirm_delete', 'confirm_deconstruction', 'confirm_rebut'), true) && !$user->admin && !sghr_user_has_right($user, 'cv->delete')) accessforbidden();
 
-if(in_array($action, ["add","edit"])) {
-    if (!$user->rights->sghr->cv->write) {
-      accessforbidden();
-    }
+// CSRF token on every state-changing action: create/update must be POST + token; the confirm box (core Form::formconfirm) and the PDF export link are sent by GET carrying the token. On failure report and fall back to the view.
+$action_export = GETPOST('action_export', 'aZ09');
+$id_cv = cvAllowedTemplate(GETPOST('id_cv', 'aZ09'));	// CV template name (cv_1|cv_2|cv_3) from an allow-list, never a raw include path
+$sghr_is_write = in_array($action, array('create', 'update', 'confirm_deconstruction', 'confirm_rebut'), true);
+$sghr_needs_token = $sghr_is_write || $action == 'confirm_delete' || $action_export == 'pdf';
+if (($sghr_is_write && $request_method !== 'POST') || ($sghr_needs_token && !verifyToken(GETPOST('token', 'aZ09')))) {
+	setEventMessages($langs->trans('InvalidToken'), null, 'errors');
+	$action = '';
+	$action_export = '';
 }
-if($action == "delete") {
-    if (!$user->rights->sghr->cv->delete) {
-      accessforbidden();
-    }
+if ($action_export == 'pdf' && $id_cv === false) {
+	setEventMessages($langs->trans('ErrorBadParameters'), null, 'errors');
+	$action_export = '';
 }
 
 // ------------------------------------------------------------------------- Actions "Create/Update/Delete"
@@ -77,19 +89,19 @@ if ($action == 'update' && $request_method === 'POST') {
     require_once 'z-actions/edit.php';
 }
 
-// If delete of request
-if ($action == 'confirm_delete' && GETPOST('confirm') == 'yes' ) {
+// If delete of request: POST only (the confirm dialog posts; a GET link must never delete)
+if ($action == 'confirm_delete' && $request_method === 'POST' && GETPOST('confirm') == 'yes' ) {
     require_once 'z-actions/show.php';
 }
 
-$action_export=GETPOST('action_export');
-$id_cv=GETPOST('id_cv');
+// $action_export / $id_cv (validated) are set in the action/CSRF block above.
+$id_cv_allowlist = $id_cv; //	// CV template name (cv_1|cv_2|cv_3), not an id: an int cast would break the PDF export (export_<template>.php)
 
 // $id_cv='cv_4';
-if (!empty($id) && $action_export == "pdf") {
+if (!empty($id) && $action_export == "pdf" && $id_cv !== false) {
     global $langs,$mysoc;
     require_once dol_buildpath('/sghr/cv/pdf/pdf.lib.php');
-    // print '<link rel="stylesheet" href= "'.dol_buildpath('/sghr/cv/Skill/css/rating.css',2).'">';
+    // print '<link rel="stylesheet" href= "'.dol_buildpath('/sghr/cv/skills/css/rating.css',1).'">';
     global $conf;
     if($id_cv=='cv_1'){
         $pdf->SetAutoPageBreak(TRUE,20);
@@ -118,10 +130,15 @@ if (!empty($id) && $action_export == "pdf") {
     $margint=$pdf->getMargins()['top'];
     $marginb=$pdf->getMargins()['bottom'];
     $array_format = pdf_getFormat();
-    $cvProfile->fetch($id);
+    $fetchresult = $cvProfile->fetch($id);
+    if ($fetchresult <= 0) {	// unknown id (or row of another entity): report and show the page without the PDF
+        setEventMessages($langs->trans('Error'), null, 'errors');
+        $action_export = '';
+    }
     $item = $cvProfile;
     $object=$cvProfile;
     
+    if ($action_export == 'pdf') {
     require_once dol_buildpath('/sghr/cv/export/export_'.$id_cv.'.php');
     $html.='<style> table.info_user{height:'.$height.'mm;} .td-2{height:35mm;} .td-4{height:'.($height-76).'mm;} .td-1{height:35mm;} #photo_user{border-radius: 50%; border: 1px solid red;}</style>';
     $html.='<style>  </style>';
@@ -129,9 +146,14 @@ if (!empty($id) && $action_export == "pdf") {
     
     $pdf->writeHTML($html, true, false, true, false, '');
     ob_start();
+    if (!headers_sent()) {
+        header('Content-Type: application/pdf');
+        header('X-Content-Type-Options: nosniff');
+    }
     $pdf->Output('E-cv.pdf', 'I');
     // ob_end_clean();
     die();
+    }
 
 }
 
@@ -151,9 +173,9 @@ $morejs  = array();
 llxHeader(array(), $modname,'','','','',$morejs,0,0);
 
 $head = ecvAdminPrepareHead($id);
-print_fiche_titre($modname);
+print load_fiche_titre($modname);
 // if($action != 'add'){
-    dol_fiche_head(
+    print dol_get_fiche_head(
         $head,
         'ecv',
         '', 
@@ -172,6 +194,8 @@ if($action == "edit")
 
 if( ($id && empty($action)) || $action == "delete" )
     require_once 'z-actions/show.php';
+
+print dol_get_fiche_end();
 
 ?>
 

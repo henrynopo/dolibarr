@@ -1,33 +1,59 @@
 <?php
-    // print_r($employeeDocs->get_document_user());
-// die();
+// Fragment of card.php, loaded after its entry gate (the rights and the token are checked there too): a direct call is refused.
+if (!defined('DOL_URL_ROOT')) {
+	die('Forbidden');
+}
 if ($action == 'create' && $request_method === 'POST') {
     global $dolibarr_main_data_root;
 
-    // debut
-    $date = explode('/', GETPOST('issuedate'));
-    $issuedate = $date[2]."-".$date[1]."-".$date[0];
+    // creating a document requires the write right and a valid CSRF token (sghr.lib.php is loaded by card.php)
+    if (!$docs_write) accessforbidden();
+    if (!verifyToken(GETPOST('token', 'aZ09'))) {
+        setEventMessages($langs->trans('InvalidToken'), null, 'errors');
+        header('Location: ./card.php?action=add&page='.(int) $page);
+        exit;
+    }
 
-    // fin
-    $datef = explode('/', GETPOST('expirydate'));
-    $expirydate = $datef[2]."-".$datef[1]."-".$datef[0];
+    // dates are posted as dd/mm/yyyy (an invalid or empty date is stored as NULL)
+    $issuedate = EmployeeDocs::dateToSql(GETPOST('issuedate', 'alpha'));
+    $expirydate = EmployeeDocs::dateToSql(GETPOST('expirydate', 'alpha'));
 
-    $sendmail = GETPOST('sendmail','int') ? GETPOST('sendmail','int') : 0;
-    $num = GETPOST('number');
-    $description = addslashes(GETPOST('description'));
-    $user22 = GETPOST('fk_user','int') ? GETPOST('fk_user','int') : 0;
-    $issuedate = $issuedate;
-    $expirydate = $expirydate;
-    $document = GETPOST('fk_type_document');
-    $destinataire = GETPOST('destinataire');
+    $sendmail = (GETPOST('sendmail', 'int') ? 1 : 0);
+    $num = trim(GETPOST('number', 'alpha'));
+    $description = trim(GETPOST('description', 'alphanohtml'));
+    $fk_user = GETPOST('fk_user', 'int');
+    $document = GETPOST('fk_type_document', 'int');
+    $destinataire = trim(GETPOST('destinataire', 'alpha'));
+
+    // the employee must exist and belong to an entity visible from the current one, the type (optional) must belong to the current entity
+    $employee = EmployeeDocs::fetchVisibleUser($fk_user);
+    if (!is_object($employee) || ($document > 0 && !EmployeeDocs::typeDocumentExists($document))) {
+        setEventMessages($langs->trans('ErrorBadParameters'), null, 'errors');
+        header('Location: ./card.php?action=add&page='.(int) $page);
+        exit;
+    }
+
+    // A payslip / an IR8A filed by hand is payroll data (see card.php): filing one needs the payroll edit
+    // scope over its employee, like the upload of a PAYSLIP / IR8A in documents_list.php. The document
+    // rights alone never cover it (a record created here is payroll-named as soon as its number, its
+    // type or one of the uploaded file names names a payslip / an IR8A).
+    $createTypeName = EmployeeDocs::fetchTypeName($document);
+    $createFileNames = array();
+    if (isset($_FILES['file']['name']) && is_array($_FILES['file']['name'])) {
+        foreach ($_FILES['file']['name'] as $createUploadedName) $createFileNames[] = (string) $createUploadedName;
+    }
+    if (sghr_is_legacy_payroll_document($num, $createTypeName, implode(',', $createFileNames))
+        && !sghr_can_access_legacy_payroll_document($db, $user, (int) $fk_user, 'edit')) {
+        accessforbidden();
+    }
 
     
    
     
     $insert = array(
-        'file'  =>  $file,
+        'file'  =>  '',
         'number'  =>  $num,
-        'fk_user'  =>  $user22,
+        'fk_user'  =>  $fk_user,
         'issuedate'  =>  $issuedate,
         'sendmail'   =>  $sendmail,
         'expirydate'  =>  $expirydate,
@@ -39,40 +65,24 @@ if ($action == 'create' && $request_method === 'POST') {
     $avance = $employeeDocs->create(1,$insert);
 
     if($avance > 0){
-
-        $nb=count($_FILES['file']['name']);
-        for ($i=0; $i < $nb ; $i++) { 
-            $TFile = $_FILES['file'];
-
-            $allowed = array ('image/pjpeg', 'image/jpeg', 'image/JPG', 'image/X-PNG', 'image/PNG', 'image/png', 'image/x-png');
-            if (in_array($_FILES['file']['type'][$i], $allowed)) {
-                $upload_dir = $conf->docsemployes->multidir_output[$conf->entity].'/'.$avance.'/pictures/';
-            }else{
-                $upload_dir = $conf->docsemployes->multidir_output[$conf->entity].'/'.$avance.'/files/';
-            }
-                
-            if (dol_mkdir($upload_dir) >= 0)
-            {
-                $destfull = $upload_dir.$TFile['name'][$i];
-                $info = pathinfo($destfull);
-                
-                $filname = dol_sanitizeFileName($TFile['name'][$i],'');
-                $destfull   = $info['dirname'].'/'.$filname;
-                $destfull   = dol_string_nohtmltag($destfull);
-                $resupload  = dol_move_uploaded_file($TFile['tmp_name'][$i], $destfull, 0, 0, $TFile['error'][$i], 0);
-            }
-        }
+        // files are stored by extension (pictures/ or files/) under the data directory of the current entity
+        $uploaderrors = array();
+        EmployeeDocs::storeUploadedFiles($avance, sghr_legacy_data_dir('docsemployes', (int) $conf->entity), 'file', $uploaderrors);
     }
 
 
     //If no SQL error we redirect to the request card
     if ($avance > 0) {
-        // header('Location: ./card.php?id='. $avance);
-        header('Location: ./card.php?id='. $avance);
+        foreach ($uploaderrors as $uploaderror) {
+            setEventMessages($uploaderror, null, 'errors');
+        }
+        header('Location: ./card.php?id='.((int) $avance));
         exit;
     } else {
         // Otherwise we display the request form with the SQL error message
-        header('Location: card.php?action=add&error=SQL_Create&msg='.$employeeDocs->error);
+        dol_syslog('sghr employeedocs create failed: '.join(',', $employeeDocs->errors), LOG_ERR);
+        setEventMessages($langs->trans('Error'), null, 'errors');
+        header('Location: ./card.php?action=add&page='.(int) $page);
         exit;
     }
 }
@@ -89,10 +99,11 @@ if($action == "add"){
 
     
 
-    print '<form method="post" action="'.$_SERVER["PHP_SELF"].'" enctype="multipart/form-data" class="card_docsemploys">';
+    print '<form method="post" action="'.dol_escape_htmltag($_SERVER["PHP_SELF"]).'" enctype="multipart/form-data" class="card_docsemploys">';
 
+    print '<input type="hidden" name="token" value="'.newToken().'" />';
     print '<input type="hidden" name="action" value="create" />';
-    print '<input type="hidden" name="page" value="'.$page.'" />';
+    print '<input type="hidden" name="page" value="'.(int) $page.'" />';
     print '<table class="noborder nc_table_" width="100%">';
         print '<tbody>';
             print '<tr>';
@@ -158,9 +169,9 @@ if($action == "add"){
     print '<tr>';
         print '<td colspan="2" >';
         print '<br>';
-        print '<input type="submit" style="display:none" value="'.$langs->trans('Valider').'" name="bouton" class="butAction inpt_valid" />';
+        print '<input type="submit" style="display:none" value="'.$langs->trans('Validate').'" name="bouton" class="butAction inpt_valid" />';
         print '<a class="butAction bt_valid">'.$langs->trans('Validate').'</a>';
-        print '<a href="./index.php?page='.$page.'" class="butAction">'.$langs->trans('Annuler').'</a>';
+        print '<a href="./index.php?page='.(int) $page.'" class="butAction">'.$langs->trans('Cancel').'</a>';
     print '</tr>';
     print '</table>';
 
