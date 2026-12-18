@@ -64,7 +64,12 @@ class StrongAuth_Entity
             ." WHERE rowid = ".(int) $entity
             ." AND active = 1"
         );
-        return $res && $db->num_rows($res) > 0;
+        if (!$res) {
+            return false;
+        }
+        $active = $db->num_rows($res) > 0;
+        $db->free($res);
+        return $active;
     }
 
     /**

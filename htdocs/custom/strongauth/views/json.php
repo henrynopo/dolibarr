@@ -28,18 +28,20 @@ require_once __DIR__.'/../../../main.inc.php';
 require_once __DIR__.'/../lib/strongauth.lib.php';
 
 // Self-diagnosing fatals: some hosts swallow PHP errors, leaving the browser
-// with an empty body ("Unexpected end of JSON input"). Emit the fatal as JSON
-// so the failure surfaces in the page's error line and the Network tab.
+// with an empty body ("Unexpected end of JSON input"). Tell the page that the
+// server died; the detail goes to the PHP error log only — this endpoint is
+// reachable pre-login.
 register_shutdown_function(function () {
     $e = error_get_last();
     if ($e && in_array($e['type'], array(E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR), true)) {
+        error_log('strongauth json.php fatal: '.$e['message'].' @ '.$e['file'].':'.$e['line']);
         if (!headers_sent()) {
             http_response_code(500);
             header('Content-Type: application/json');
         }
         echo json_encode(array(
             'ok' => false,
-            'error' => 'PHP fatal: '.$e['message'].' @ '.basename($e['file']).':'.$e['line'],
+            'error' => 'Internal server error (see the PHP error log)',
         ));
     }
 });
@@ -49,7 +51,8 @@ register_shutdown_function(function () {
 $sessionUser = null;
 if (!empty($_SESSION['dol_login'])) {
     $sessionUser = new User($db);
-    if ($sessionUser->fetch(0, $_SESSION['dol_login'], '', 1, -1) <= 0) {
+    if ($sessionUser->fetch(0, $_SESSION['dol_login'], '', 1, -1) <= 0
+        || $sessionUser->status != $sessionUser::STATUS_ENABLED) {
         $sessionUser = null;
     }
 }
@@ -57,6 +60,16 @@ if (!empty($_SESSION['dol_login'])) {
 $langs->load('strongauth@strongauth');
 
 header('Content-Type: application/json');
+
+// The session cookie is SameSite=Lax, so a cross-site form post arrives
+// without a session and is refused below. This header check closes the door
+// on browsers/configs where that does not hold: a same-origin fetch() is
+// never reported as "cross-site".
+if (isset($_SERVER['HTTP_SEC_FETCH_SITE']) && $_SERVER['HTTP_SEC_FETCH_SITE'] === 'cross-site') {
+    http_response_code(403);
+    echo json_encode(array('error' => 'cross-site request refused'));
+    exit;
+}
 
 $rawBody = file_get_contents('php://input');
 $payload = is_string($rawBody) ? json_decode($rawBody, true) : null;
@@ -66,20 +79,11 @@ if (!is_array($payload)) {
     exit;
 }
 
-$action = isset($payload['action']) ? (string) $payload['action'] : '';
-$factor = isset($payload['factor']) ? (string) $payload['factor'] : '';
+// Plain strings only: anything else (an array, a number) is not a known
+// action/factor and must not end up in the output as a PHP warning either.
+$action = isset($payload['action']) && is_string($payload['action']) ? $payload['action'] : '';
+$factor = isset($payload['factor']) && is_string($payload['factor']) ? $payload['factor'] : '';
 
-// Request-trace log: HTTP-layer oddities on this host swallow responses, so
-// persist the execution trail to a file we control. Remove when stable.
-if (in_array($action, array('register_begin', 'register_finish', 'assert_begin'), true)) {
-    @file_put_contents(
-        __DIR__.'/../webauthn_trace.log',
-        date('c')." action={$action} actor=".(int) ($actorId ?? 0)
-        ." body=".(isset($payload['attestation']) ? substr((string) json_encode($payload['attestation']), 0, 120) : '-')
-        ."\n",
-        FILE_APPEND
-    );
-}
 if ($factor !== 'webauthn') {
     http_response_code(400);
     echo json_encode(array('error' => 'unsupported factor'));
@@ -121,6 +125,10 @@ if (in_array($action, array('register_begin', 'register_finish'), true)) {
         echo json_encode(array('error' => 'no pending 2FA session'));
         exit;
     }
+    // This fetch carries no entity parameter, so it runs on the default
+    // company's constants. Switch to the company the login was started in:
+    // passkey rows and settings are per entity.
+    StrongAuth_Entity::adoptConsts(StrongAuth_Entity::loginPageEntity());
     // Only users whose resolved auth path offers webauthn may start an
     // assertion (external users must never authenticate with a Passkey).
     $pendingFactors = $_SESSION['strongauth_pending_path']['available_factors'] ?? array();
@@ -145,21 +153,14 @@ try {
             exit;
 
         case 'register_finish':
-            @file_put_contents(__DIR__.'/../webauthn_trace.log', date('c')." finish: entering try\n", FILE_APPEND);
             $attestation = isset($payload['attestation']) ? json_encode($payload['attestation'], JSON_UNESCAPED_SLASHES) : '';
             if ($attestation === '') {
                 http_response_code(400);
                 echo json_encode(array('error' => 'missing attestation'));
                 exit;
             }
-            try {
-                $resp = $factorObj->finishRegistration($actorId, $attestation);
-                @file_put_contents(__DIR__.'/../webauthn_trace.log', date('c')." finish: OK cred=".substr($resp['credential_id'] ?? '?', 0, 16)."\n", FILE_APPEND);
-                echo json_encode(array('ok' => true, 'credential' => $resp));
-            } catch (Throwable $fin) {
-                @file_put_contents(__DIR__.'/../webauthn_trace.log', date('c')." finish: THROWN ".get_class($fin).": ".$fin->getMessage()."\n", FILE_APPEND);
-                throw $fin;
-            }
+            $resp = $factorObj->finishRegistration($actorId, $attestation);
+            echo json_encode(array('ok' => true, 'credential' => $resp));
             exit;
 
         case 'assert_begin':
@@ -188,8 +189,12 @@ try {
             exit;
     }
 } catch (Throwable $e) {
-    dol_syslog('json.php: '.$e->getMessage(), LOG_WARNING);
+    dol_syslog('json.php: '.get_class($e).': '.$e->getMessage(), LOG_WARNING);
     http_response_code(400);
-    echo json_encode(array('error' => get_class($e).': '.$e->getMessage()));
+    // This endpoint is reachable pre-login: the exception detail (SQL, paths)
+    // goes to an authenticated user only, anonymous callers get the class name.
+    echo json_encode(array(
+        'error' => $sessionUser !== null ? get_class($e).': '.$e->getMessage() : 'request failed ('.get_class($e).')',
+    ));
     exit;
 }

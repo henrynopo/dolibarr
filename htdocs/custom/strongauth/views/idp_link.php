@@ -48,8 +48,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $action === 'unlink') {
              . " WHERE rowid = ".(int) $rowId
              . " AND fk_user = ".(int) $target
              . " AND entity = ".(int) $conf->entity;
-        $db->query($sql);
-        setEventMessage($langs->trans('StrongAuthIdpUnlinked'), 'mesgs');
+        $resql = $db->query($sql);
+        if (!$resql) {
+            dol_syslog('idp_link: cannot delete binding rowid '.$rowId.' of user '.$target.': '.$db->lasterror, LOG_ERR);
+            setEventMessage($langs->trans('StrongAuthEnrollSaveFailed'), 'errors');
+        } else {
+            setEventMessage($langs->trans('StrongAuthIdpUnlinked'), 'mesgs');
+        }
         header('Location: '.STRONGAUTH_MODULE_URL_ROOT.'/views/idp_link.php');
         exit;
     }
@@ -94,6 +99,7 @@ $res = $db->query($sql);
 $rows = array();
 if ($res) {
     while ($obj = $db->fetch_object($res)) { $rows[] = $obj; }
+    $db->free($res);
 }
 
 if (empty($rows)) {
@@ -108,17 +114,22 @@ if (empty($rows)) {
     print '<td>'.$langs->trans('StrongAuthAction').'</td>';
     print '</tr>';
     foreach ($rows as $row) {
+        // The module stores UTC; show the times in the user's timezone.
+        $boundTs = StrongAuth_Time::eventTs((string) $row->bound_at);
+        $usedTs  = StrongAuth_Time::eventTs((string) ($row->last_used_at ?? ''));
+        $boundAt = $boundTs === false ? (string) $row->bound_at : dol_print_date($boundTs, 'dayhour', 'tzuser');
+        $lastUsed = $usedTs === false ? (string) ($row->last_used_at ?? '') : dol_print_date($usedTs, 'dayhour', 'tzuser');
         print '<tr class="oddeven">';
         print '<td>'.dol_escape_htmltag($row->provider).'</td>';
         print '<td><code>'.dol_escape_htmltag(substr($row->subject, 0, 16)).'…</code></td>';
-        print '<td>'.dol_escape_htmltag($row->bound_at).'</td>';
-        print '<td>'.dol_escape_htmltag($row->last_used_at ?? '').'</td>';
+        print '<td>'.dol_escape_htmltag($boundAt).'</td>';
+        print '<td>'.dol_escape_htmltag($lastUsed).'</td>';
         $formUrl = STRONGAUTH_MODULE_URL_ROOT.'/views/idp_link.php';
         print '<td>';
         print '<form method="POST" action="'.dol_escape_htmltag($formUrl).'" style="display:inline">';
         print '<input type="hidden" name="sa" value="unlink">';
         print '<input type="hidden" name="rowid" value="'.(int) $row->rowid.'">';
-        print '<input type="hidden" name="token" value="'.dol_escape_htmltag($_SESSION['token']).'">';
+        print '<input type="hidden" name="token" value="'.dol_escape_htmltag(newToken()).'">';
         print '<button type="submit" class="button">'.dol_escape_htmltag($langs->trans('StrongAuthIdpUnlink')).'</button>';
         print '</form>';
         print '</td>';

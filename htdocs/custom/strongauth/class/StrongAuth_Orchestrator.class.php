@@ -77,9 +77,9 @@ class StrongAuth_Orchestrator
             // passes strongauth_sso sessions through directly.
             if ($hasTotp || ($allowPass && $hasPasskey)) {
                 $strategy   = $hasTotp ? 'force_totp' : 'factor_choice';
-                $available  = array_values(array_filter(array_merge(
+                $available  = array_values(array_filter(array(
                     $hasTotp ? ['totp'] : [],
-                    $hasPasskey ? ['webauthn'] : []
+                    ($allowPass && $hasPasskey) ? ['webauthn'] : []
                 )));
             } else {
                 $strategy   = 'pass_through';
@@ -178,6 +178,14 @@ class StrongAuth_Orchestrator
         // Normalize the address too — Dolibarr may store mixed-case emails and
         // callers pass $user->email verbatim.
         $email = dol_strtolower($email);
+        // A plain address holds exactly one "@": anything with a second one, a
+        // query string, a double quote or a space is external, whatever it ends
+        // with. Characters legal in an unquoted local part (like the apostrophe)
+        // stay accepted: wrongly calling an insider an outsider would let it
+        // skip the "insiders sign in with the IdP" rule.
+        if (substr_count($email, '@') !== 1 || preg_match('/[\s?;"<>()\[\]\\\\,]/', $email)) {
+            return false;
+        }
         $domains = $this->internalDomains();
         foreach ($domains as $d) {
             $d = trim($d);
@@ -211,8 +219,7 @@ class StrongAuth_Orchestrator
              . " WHERE fk_user = ".(int) $userId
              . " AND entity = ".(int) $conf->entity
              . " AND enabled = 1 LIMIT 1";
-        $res = $this->db->query($sql);
-        return $res && $this->db->num_rows($res) > 0;
+        return $this->rowExists($sql);
     }
 
     /**
@@ -225,8 +232,7 @@ class StrongAuth_Orchestrator
              . " WHERE fk_user = ".(int) $userId
              . " AND entity = ".(int) $conf->entity
              . " LIMIT 1";
-        $res = $this->db->query($sql);
-        return $res && $this->db->num_rows($res) > 0;
+        return $this->rowExists($sql);
     }
 
     /**
@@ -240,8 +246,7 @@ class StrongAuth_Orchestrator
              . " AND used = 0"
              . " AND entity = ".(int) $conf->entity
              . " LIMIT 1";
-        $res = $this->db->query($sql);
-        return $res && $this->db->num_rows($res) > 0;
+        return $this->rowExists($sql);
     }
 
     /**
@@ -254,8 +259,24 @@ class StrongAuth_Orchestrator
              . " WHERE fk_user = ".(int) $userId
              . " AND entity = ".(int) $conf->entity
              . " LIMIT 1";
+        return $this->rowExists($sql);
+    }
+
+    /**
+     * True when a SELECT ... LIMIT 1 returns a row.
+     *
+     * @param	string	$sql	Statement to run
+     * @return	boolean			False when the statement fails
+     */
+    private function rowExists(string $sql): bool
+    {
         $res = $this->db->query($sql);
-        return $res && $this->db->num_rows($res) > 0;
+        if (!$res) {
+            return false;
+        }
+        $found = $this->db->num_rows($res) > 0;
+        $this->db->free($res);
+        return $found;
     }
 
     /**

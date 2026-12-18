@@ -42,13 +42,21 @@ class StrongAuth_OIDCClient
      */
     public function discovery(string $issuerUrl): array
     {
+        // The issuer is the trust anchor of a sign-in: its discovery document
+        // names where the client secret and the authorization code are sent and
+        // where the signing keys come from.
+        $this->assertHttps($issuerUrl);
+
         if (isset(self::$discoveryCache[$issuerUrl])) {
             return self::$discoveryCache[$issuerUrl];
         }
 
         $wellKnown = rtrim($issuerUrl, '/').'/.well-known/openid-configuration';
         $doc = $this->httpGetJson($wellKnown);
-        if (!is_array($doc) || empty($doc['authorization_endpoint'])) {
+        if (!is_array($doc)
+            || !is_string($doc['authorization_endpoint'] ?? null) || $doc['authorization_endpoint'] === ''
+            || !is_string($doc['token_endpoint'] ?? null) || $doc['token_endpoint'] === ''
+            || !is_string($doc['jwks_uri'] ?? null) || $doc['jwks_uri'] === '') {
             throw new RuntimeException('OIDC discovery failed for '.$issuerUrl);
         }
         self::$discoveryCache[$issuerUrl] = $doc;
@@ -94,6 +102,8 @@ class StrongAuth_OIDCClient
         if (!empty($params['acr_values'])) {
             $query['acr_values'] = $params['acr_values'];
         }
+        // The browser is sent to this URL with the client_id, state and nonce.
+        $this->assertHttps($discovery['authorization_endpoint']);
         return $discovery['authorization_endpoint']
             .(strpos($discovery['authorization_endpoint'], '?') === false ? '?' : '&')
             .http_build_query($query, '', '&', PHP_QUERY_RFC3986);
@@ -201,6 +211,7 @@ class StrongAuth_OIDCClient
     /** @return array<string,mixed> */
     public function httpGetJson(string $url, array $headers = array()): array
     {
+        $this->assertHttps($url);
         $ch = curl_init($url);
         curl_setopt_array($ch, array(
             CURLOPT_RETURNTRANSFER => true,
@@ -208,12 +219,11 @@ class StrongAuth_OIDCClient
             CURLOPT_FOLLOWLOCATION => true,
             CURLOPT_MAXREDIRS      => 3,
             CURLOPT_HTTPHEADER     => array_merge(array('Accept: application/json'), $headers),
-        ));
+        ) + self::tlsOnly());
         $body = curl_exec($ch);
         if ($body === false) {
             throw new RuntimeException('HTTP GET failed: '.curl_error($ch).' (URL: '.$url.')');
         }
-        curl_close($ch);
         $decoded = json_decode($body, true);
         if (!is_array($decoded)) {
             throw new RuntimeException('HTTP GET returned non-JSON (URL: '.$url.')');
@@ -224,6 +234,7 @@ class StrongAuth_OIDCClient
     /** @return array<string,mixed> */
     public function httpPostForm(string $url, array $form): array
     {
+        $this->assertHttps($url);
         $ch = curl_init($url);
         curl_setopt_array($ch, array(
             CURLOPT_RETURNTRANSFER => true,
@@ -234,13 +245,12 @@ class StrongAuth_OIDCClient
                 'Accept: application/json',
                 'Content-Type: application/x-www-form-urlencoded',
             ),
-        ));
+        ) + self::tlsOnly());
         $body = curl_exec($ch);
         if ($body === false) {
             throw new RuntimeException('HTTP POST failed: '.curl_error($ch).' (URL: '.$url.')');
         }
         $status = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-        curl_close($ch);
         $decoded = json_decode($body, true);
         if (!is_array($decoded)) {
             throw new RuntimeException('HTTP POST returned non-JSON (URL: '.$url.', status: '.$status.')');
@@ -249,6 +259,40 @@ class StrongAuth_OIDCClient
             throw new RuntimeException('HTTP POST error '.$status.': '.($decoded['error_description'] ?? $decoded['error'] ?? 'unknown'));
         }
         return $decoded;
+    }
+
+    /**
+     * Refuse anything but https for an IdP endpoint. The client secret, the
+     * authorization code and the bearer token travel on these requests, and the
+     * signing keys fetched here decide who is allowed in: over plain http anyone
+     * on the network path could impersonate any user.
+     *
+     * @param  string $url  Issuer or endpoint URL taken from the configuration
+     * @return void
+     * @throws RuntimeException
+     */
+    private function assertHttps(string $url): void
+    {
+        $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
+        if ($scheme !== 'https') {
+            throw new RuntimeException('Refused a non-https OIDC endpoint'.($scheme === '' ? '' : ' ('.$scheme.')'));
+        }
+    }
+
+    /**
+     * curl options that keep the request — and any redirect it follows — on TLS.
+     * The string form exists since PHP 8.3, the integer one before.
+     *
+     * @return array<int|string,mixed>
+     */
+    private static function tlsOnly(): array
+    {
+        if (defined('CURLOPT_PROTOCOLS_STR')) {
+            return array(CURLOPT_PROTOCOLS_STR => 'https', CURLOPT_REDIR_PROTOCOLS_STR => 'https');
+        }
+        return defined('CURLOPT_REDIR_PROTOCOLS')
+            ? array(CURLOPT_PROTOCOLS => CURLPROTO_HTTPS, CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS)
+            : array();
     }
 
     /**

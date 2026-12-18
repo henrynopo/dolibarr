@@ -107,7 +107,7 @@ class Factor_WebAuthn implements FactorInterface
                 (string) $userId                    // userHandle binding — credential must belong to this user
             );
 
-            $this->touchLastUsed($publicKeyCredential->getRawId(), $verified->getCounter());
+            $this->touchLastUsed(StrongAuth_WebauthnRepo::storedCredentialId($publicKeyCredential->getRawId()), $verified->getCounter());
             StrongAuth_Audit::log(
                 $this->db(),
                 $userId,
@@ -360,7 +360,7 @@ class Factor_WebAuthn implements FactorInterface
     {
         $db = $this->db();
         $db->query("UPDATE ".MAIN_DB_PREFIX."strongauth_webauthn"
-            ." SET last_used_at = '".$db->idate(gmdate('Y-m-d H:i:s'))."',"
+            ." SET last_used_at = '".StrongAuth_Time::sqlNow()."',"
             ." sign_count = ".(int) $counter
             ." WHERE credential_id = '".$db->escape($credIdB64)."'");
     }
@@ -368,12 +368,12 @@ class Factor_WebAuthn implements FactorInterface
     private function persistChallenge(int $userId, string $challenge, string $purpose): void
     {
         $db = $this->db();
-        $cutoff = $db->idate(gmdate('Y-m-d H:i:s', time() - self::CHALLENGE_TTL));
+        // A new challenge supersedes the ones held for the same user and
+        // purpose, so repeated calls leave no rows behind: at most one is live.
         $db->query(
             "DELETE FROM ".MAIN_DB_PREFIX."strongauth_webauthn_challenge"
             ." WHERE fk_user = ".(int) $userId
             ." AND purpose = '".$db->escape($purpose)."'"
-            ." AND created_at < '".$cutoff."'"
         );
         $db->query(
             "INSERT INTO ".MAIN_DB_PREFIX."strongauth_webauthn_challenge"
@@ -382,7 +382,7 @@ class Factor_WebAuthn implements FactorInterface
             .(int) $userId.","
             ."'".$db->escape($challenge)."',"
             ."'".$db->escape($purpose)."',"
-            ."'".$db->idate(gmdate('Y-m-d H:i:s'))."')"
+            ."'".StrongAuth_Time::sqlNow()."')"
         );
     }
 
@@ -390,7 +390,7 @@ class Factor_WebAuthn implements FactorInterface
     private function consumeChallenge(int $userId, string $purpose): ?string
     {
         $db = $this->db();
-        $cutoff = $db->idate(gmdate('Y-m-d H:i:s', time() - self::CHALLENGE_TTL));
+        $cutoff = StrongAuth_Time::sqlNow(time() - self::CHALLENGE_TTL);
         $sql = "SELECT rowid, challenge FROM ".MAIN_DB_PREFIX."strongauth_webauthn_challenge"
              . " WHERE fk_user = ".(int) $userId
              . " AND purpose = '".$db->escape($purpose)."'"
@@ -402,11 +402,22 @@ class Factor_WebAuthn implements FactorInterface
             return null;
         }
         $row = $db->fetch_array($res);
-        $db->query(
+        $db->free($res);
+        // Single use: "still unconsumed" belongs to the UPDATE and the affected
+        // row is counted, so two submissions of the same challenge cannot both pass.
+        $upd = $db->query(
             "UPDATE ".MAIN_DB_PREFIX."strongauth_webauthn_challenge"
-            ." SET consumed_at = '".$db->idate(gmdate('Y-m-d H:i:s'))."'"
+            ." SET consumed_at = '".StrongAuth_Time::sqlNow()."'"
             ." WHERE rowid = ".(int) $row['rowid']
+            ." AND consumed_at IS NULL"
         );
+        $consumed = $upd && (int) $db->affected_rows($upd) === 1;
+        if ($upd) {
+            $db->free($upd);
+        }
+        if (!$consumed) {
+            return null;
+        }
         return (string) $row['challenge'];
     }
 

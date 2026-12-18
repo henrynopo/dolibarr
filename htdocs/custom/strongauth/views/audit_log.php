@@ -28,17 +28,44 @@ if (empty($user->rights->strongauth->audit)) {
 $langs->load('strongauth@strongauth');
 $langs->load('admin');
 
-$filterUserId    = (int) GETPOST('filter_userid', 'int');
-$filterEventType = GETPOST('filter_event', 'aZ09');
-$filterMethod    = GETPOST('filter_method', 'aZ09');
-$filterIp        = GETPOST('filter_ip', 'alphanohtml');
-$filterFrom      = GETPOST('filter_from', 'alphanohtml');
-$filterTo        = GETPOST('filter_to', 'alphanohtml');
-$page            = max(0, GETPOST('page', 'int'));
+// A parameter sent as an array ("filter_ip[]=x") must never reach the SQL layer as an array.
+$stringParam = static function (string $key, string $check): string {
+    $value = GETPOST($key, $check);
+    return is_string($value) ? $value : '';
+};
+$filterUserId    = GETPOSTINT('filter_userid');
+$filterEventType = $stringParam('filter_event', 'aZ09');
+$filterMethod    = $stringParam('filter_method', 'aZ09');
+$filterIp        = $stringParam('filter_ip', 'alphanohtml');
+$filterFrom      = $stringParam('filter_from', 'alphanohtml');
+$filterTo        = $stringParam('filter_to', 'alphanohtml');
+$page            = max(0, GETPOSTINT('page'));
 $pageSize        = 50;
 
+// Audit rows are stored in UTC (StrongAuth_Audit::log) while the page shows
+// them in the administrator's timezone. The day boundaries typed in the
+// filters belong to that same timezone: convert them before comparing.
+try {
+    $userTz = new DateTimeZone(!empty($_SESSION['dol_tz_string']) ? $_SESSION['dol_tz_string'] : getDolGlobalString('MAIN_DOLIBARR_USER_TIMEZONE', 'UTC'));
+    $utcTz = new DateTimeZone('UTC');
+} catch (Throwable $e) {
+    $userTz = $utcTz = new DateTimeZone('UTC');
+}
+$utcBoundary = static function (string $date, string $time) use ($userTz, $utcTz): ?string {
+    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) {
+        return null;
+    }
+    try {
+        return (new DateTime($date.' '.$time, $userTz))->setTimezone($utcTz)->format('Y-m-d H:i:s');
+    } catch (Throwable $e) {
+        return null;
+    }
+};
+$fromUtc = $utcBoundary($filterFrom, '00:00:00');
+$toUtc   = $utcBoundary($filterTo, '23:59:59');
+
 $where = array("entity = ".(int) $conf->entity);
-if ($filterUserId) {
+if ($filterUserId > 0) {
     $where[] = "fk_user = ".(int) $filterUserId;
 }
 if (!empty($filterEventType)) {
@@ -50,11 +77,11 @@ if (!empty($filterMethod)) {
 if (!empty($filterIp)) {
     $where[] = "ip_address LIKE '%".$db->escape($filterIp)."%'";
 }
-if (!empty($filterFrom)) {
-    $where[] = "event_time >= '".$db->escape($filterFrom)." 00:00:00'";
+if ($fromUtc !== null) {
+    $where[] = "event_time >= '".$db->escape($fromUtc)."'";
 }
-if (!empty($filterTo)) {
-    $where[] = "event_time <= '".$db->escape($filterTo)." 23:59:59'";
+if ($toUtc !== null) {
+    $where[] = "event_time <= '".$db->escape($toUtc)."'";
 }
 $whereSql = "WHERE ".implode(' AND ', $where);
 
@@ -74,7 +101,7 @@ $sql = "SELECT a.rowid, a.event_time, a.fk_user, a.username_try, a.event_type, a
 $res = $db->query($sql);
 
 $totalRes = $db->query("SELECT COUNT(*) AS c FROM ".MAIN_DB_PREFIX."strongauth_audit ".$whereSql);
-$totalRow = $db->fetch_object($totalRes);
+$totalRow = ($totalRes ? $db->fetch_object($totalRes) : null);
 $total = (int) ($totalRow->c ?? 0);
 
 llxHeader('', $langs->trans('StrongAuthAuditTitle'), '', '', 0, 0, '', '', '', 'mod-admin page-strongauth');
@@ -126,8 +153,11 @@ if ($res) {
         $userLabel = $row->fk_user
             ? dol_escape_htmltag(trim(($row->firstname ?? '').' '.($row->lastname ?? '')).' ('.$row->user_login.')')
             : '<span class="opacitymedium">'.dol_escape_htmltag($row->username_try ?? '').'</span>';
+        // Stored in UTC, shown in the administrator's timezone (same one the date filters use).
+        $eventTs = StrongAuth_Time::eventTs((string) $row->event_time);
+        $eventAt = $eventTs === false ? (string) $row->event_time : dol_print_date($eventTs, 'dayhoursec', 'tzuser');
         print '<tr>'
-            .'<td>'.dol_escape_htmltag($row->event_time).'</td>'
+            .'<td>'.dol_escape_htmltag($eventAt).'</td>'
             .'<td>'.$userLabel.'</td>'
             .'<td>'.dol_escape_htmltag($row->event_type).'</td>'
             .'<td>'.dol_escape_htmltag($row->method ?? '').'</td>'
@@ -148,10 +178,10 @@ $base = '?'.http_build_query(array_filter(array(
 )));
 print '<p>'.$langs->trans('Page').' '.($page + 1).' / '.$totalPages.' ('.$total.' '.$langs->trans('Records').')</p>';
 if ($page > 0) {
-    print '<a class="button" href="'.$base.'&page='.($page - 1).'">&laquo; '.$langs->trans('Previous').'</a> ';
+    print '<a class="button" href="'.dol_escape_htmltag($base).'&amp;page='.($page - 1).'">&laquo; '.$langs->trans('Previous').'</a> ';
 }
 if ($page + 1 < $totalPages) {
-    print '<a class="button" href="'.$base.'&page='.($page + 1).'">'.$langs->trans('Next').' &raquo;</a>';
+    print '<a class="button" href="'.dol_escape_htmltag($base).'&amp;page='.($page + 1).'">'.$langs->trans('Next').' &raquo;</a>';
 }
 
 llxFooter();

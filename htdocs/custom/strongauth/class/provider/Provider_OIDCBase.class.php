@@ -30,11 +30,50 @@ abstract class Provider_OIDCBase implements ProviderInterface
     /** @var StrongAuth_OIDCClient */
     protected $client;
 
+    /** @var string State issued by the last beginAuthorization() of this instance. */
+    protected $lastState = '';
+
     public function __construct(array $config, ?string $clientSecret)
     {
         $this->config       = $config;
         $this->clientSecret = $clientSecret;
         $this->client       = new StrongAuth_OIDCClient();
+    }
+
+    /**
+     * State issued by the last beginAuthorization() ('' when none was issued).
+     * The controller binds it to the starting browser before redirecting.
+     *
+     * @return string
+     */
+    public function lastState(): string
+    {
+        return $this->lastState;
+    }
+
+    /**
+     * Delete the dead rows of the sign-in tables. A challenge row is useless
+     * once its 10-minute TTL is over and a one-time SSO session row once its
+     * token expired, yet every sign-in adds one of each: without this they
+     * grow forever. Called now and then by beginAuthorization(); never throws
+     * — housekeeping must not break a sign-in.
+     *
+     * @param	DoliDB	$db	Database handler
+     * @return	void
+     */
+    public static function purgeExpired(DoliDB $db): void
+    {
+        $jobs = array(
+            array('strongauth_idp_challenge', 'created_at', time() - 86400),        // TTL 600 s, keep 24 h
+            array('strongauth_sso_session',   'expires_at', time() - 30 * 86400),   // sign-in trail, keep 30 days
+        );
+        foreach ($jobs as $job) {
+            $sql = "DELETE FROM ".MAIN_DB_PREFIX.$job[0]
+                 . " WHERE ".$job[1]." < '".StrongAuth_Time::sqlNow($job[2])."'";
+            if (!$db->query($sql)) {
+                dol_syslog('StrongAuth purgeExpired failed on '.$job[0].': '.$db->lasterror, LOG_WARNING);
+            }
+        }
     }
 
     /**
@@ -139,10 +178,13 @@ abstract class Provider_OIDCBase implements ProviderInterface
      *   1. Generate state, nonce, PKCE verifier
      *   2. Persist them in llx_strongauth_idp_challenge
      *   3. Return the authorization URL to redirect to
+     * The state stays readable through lastState() so the caller can bind it
+     * to the starting browser (StrongAuth_BrowserBinding) before redirecting.
      *
      * @param User   $user     Optional — for login_hint (e.g. Entra's email hint)
      * @param array  $context  Optional — may contain 'login_hint' or 'redirect_after'
      * @return string          Authorization URL (caller redirects the browser)
+     * @throws RuntimeException when the challenge row cannot be saved
      */
     public function beginAuthorization(?User $user, array $context = array()): string
     {
@@ -167,9 +209,20 @@ abstract class Provider_OIDCBase implements ProviderInterface
              ."'".$db->escape($verifier)."',"
              ."'".$db->escape($this->id())."',"
              ."'".$db->escape($redirectAfter)."',"
-             ."'".$db->idate(gmdate('Y-m-d H:i:s'))."',"
+             ."'".StrongAuth_Time::sqlNow()."',"
              .(int) $this->entity().")";
-        $db->query($sql);
+        if (!$db->query($sql)) {
+            // Fail here, with the cause in the log: a state that was never
+            // saved would only be rejected after the whole IdP round trip.
+            throw new RuntimeException($this->id().': the sign-in state could not be saved: '.$db->lasterror);
+        }
+        $this->lastState = $state;
+
+        // Housekeeping of the sign-in tables (see purgeExpired()): every
+        // 50th flow start is more than enough.
+        if (random_int(1, 50) === 1) {
+            self::purgeExpired($db);
+        }
 
         $params = array(
             'client_id'             => (string) $this->config['client_id'],
@@ -213,10 +266,11 @@ abstract class Provider_OIDCBase implements ProviderInterface
      */
     public function handleCallback(array $params): array
     {
-        global $conf, $db;
+        global $conf, $db, $langs;
 
-        $state = (string) ($params['state'] ?? '');
-        $code  = (string) ($params['code']  ?? '');
+        // Scalars only: a repeated query parameter would arrive as an array.
+        $state = isset($params['state']) && is_string($params['state']) ? $params['state'] : '';
+        $code  = isset($params['code']) && is_string($params['code']) ? $params['code'] : '';
         if ($state === '' || $code === '') {
             throw new RuntimeException($this->id().': missing state or code');
         }
@@ -229,10 +283,12 @@ abstract class Provider_OIDCBase implements ProviderInterface
             throw new RuntimeException($this->id().': the stored client secret cannot be decrypted with the current key - re-enter it in the SSO provider setup');
         }
 
-        // 1. Validate state and consume the challenge row.
+        // 1. Validate state and consume the challenge row. Null means the
+        //    state is unknown or belongs to another provider; replay and
+        //    expiry throw inside consumeChallenge with a specific message.
         $row = $this->consumeChallenge($state);
         if ($row === null) {
-            throw new RuntimeException($this->id().': invalid or expired state');
+            throw new RuntimeException($this->id().': '.$langs->trans('StrongAuthSsoStateInvalid'));
         }
 
         // 2. Exchange code for tokens.
@@ -306,10 +362,13 @@ abstract class Provider_OIDCBase implements ProviderInterface
              ."'".$db->escape($issuer)."',"
              ."'".$db->escape($amr)."',"
              ."'".$db->escape($acr)."',"
-             ."'".$db->idate(gmdate('Y-m-d H:i:s'))."',"
-             ."'".$db->idate(gmdate('Y-m-d H:i:s', $expiresAt))."',"
+             ."'".StrongAuth_Time::sqlNow()."',"
+             ."'".StrongAuth_Time::sqlNow($expiresAt)."',"
              .(int) $this->entity().")";
-        $db->query($sql);
+        if (!$db->query($sql)) {
+            // Without this row the pickup on index.php would fail silently.
+            throw new RuntimeException($this->id().': the SSO session could not be saved: '.$db->lasterror);
+        }
 
         StrongAuth_Audit::log(
             $db,
@@ -388,10 +447,17 @@ abstract class Provider_OIDCBase implements ProviderInterface
              . " WHERE email = '".$db->escape($email)."'"
              . " AND entity IN (0, ".(int) $lookupEntity.")"
              . " AND statut = 1"
-             . " ORDER BY entity DESC"
+             // Oldest account first: when two active accounts share the email
+             // the long-standing one always wins, never one created later.
+             . " ORDER BY entity DESC, rowid ASC"
              . " LIMIT 1";
         $res = $db->query($sql);
-        $userId = ($res && ($obj = $db->fetch_object($res))) ? (int) $obj->rowid : 0;
+        $userId = 0;
+        if ($res) {
+            $obj = $db->fetch_object($res);
+            $db->free($res);
+            $userId = $obj ? (int) $obj->rowid : 0;
+        }
 
         if ($userId <= 0 && $this->autoProvisionEnabled()) {
             $userId = $this->autoProvisionUser($email, $claims);
@@ -418,17 +484,30 @@ abstract class Provider_OIDCBase implements ProviderInterface
     protected function autoProvisionUser(string $email, array $claims): int
     {
         global $db;
+
         $login = preg_replace('/[^a-z0-9._-]/i', '', explode('@', $email)[0]);
         $login = substr($login, 0, 32);
-        // Avoid clashing with existing logins.
-        $base = $login;
+        if ($login === '') {
+            $login = 'user';
+        }
+        // Avoid clashing with existing logins: every login built on the same
+        // stem is read at once, the first free suffix is then picked in memory.
+        $base  = $login;
+        $taken = $this->loginsWithStem($base);
         $n = 0;
-        while ($this->loginExists($login)) {
+        while (isset($taken[$login])) {
             $n++;
             $login = substr($base, 0, 30).$n;
         }
         $placeholder = 'disabled-'.$this->id().'-'.bin2hex(random_bytes(8));
-        $now = $db->idate(gmdate('Y-m-d H:i:s'));
+        $now = StrongAuth_Time::sqlNow();
+        // Same placement as the lookup above: in transverse mode user rows
+        // live in entity 1 — created elsewhere, the next sign-in would not
+        // find the account and provision a duplicate.
+        $userEntity = $this->entity();
+        if (isModEnabled('multicompany') && getDolGlobalString('MULTICOMPANY_TRANSVERSE_MODE')) {
+            $userEntity = 1;
+        }
         $sql = "INSERT INTO ".MAIN_DB_PREFIX."user"
              . " (login, email, pass_crypted, admin, statut, entity, datec)"
              . " VALUES ("
@@ -437,7 +516,7 @@ abstract class Provider_OIDCBase implements ProviderInterface
              ."'".$db->escape($placeholder)."',"
              ."0,"
              ."1,"
-             .(int) $this->entity().","
+             .(int) $userEntity.","
              ."'".$now."')";
         if (!$db->query($sql)) {
             return 0;
@@ -445,11 +524,33 @@ abstract class Provider_OIDCBase implements ProviderInterface
         return (int) $db->last_insert_id(MAIN_DB_PREFIX."user");
     }
 
-    private function loginExists(string $login): bool
+    /**
+     * Logins equal to $stem, or made of $stem followed by digits (the suffixes
+     * autoProvisionUser() adds). One query for the whole set.
+     *
+     * @param  string $stem  Stem to test
+     * @return array<string,true>  Existing logins, keyed by login
+     */
+    private function loginsWithStem(string $stem): array
     {
-        global $conf, $db;
-        $res = $db->query("SELECT rowid FROM ".MAIN_DB_PREFIX."user WHERE login = '".$db->escape($login)."' LIMIT 1");
-        return $res && $db->num_rows($res) > 0;
+        global $db;
+        $taken = array();
+        $pattern = '/^'.preg_quote($stem, '/').'[0-9]*$/';
+        $res = $db->query(
+            "SELECT login FROM ".MAIN_DB_PREFIX."user"
+            . " WHERE LEFT(login, ".dol_strlen($stem).") = '".$db->escape($stem)."'"
+        );
+        if ($res) {
+            while ($obj = $db->fetch_object($res)) {
+                if (preg_match($pattern, (string) $obj->login)) {
+                    $taken[(string) $obj->login] = true;
+                }
+            }
+            $db->free($res);
+        }
+        // A failed query is not an "all clear": the INSERT then has to rely on
+        // the unique index of llx_user.login and fails harmlessly.
+        return $taken;
     }
 
     /**
@@ -458,7 +559,7 @@ abstract class Provider_OIDCBase implements ProviderInterface
     protected function upsertBinding(int $userId, string $subject, string $issuer, array $claims): void
     {
         global $conf, $db;
-        $now = $db->idate(gmdate('Y-m-d H:i:s'));
+        $now = StrongAuth_Time::sqlNow();
         $sql = "SELECT rowid FROM ".MAIN_DB_PREFIX."strongauth_idp_binding"
              . " WHERE provider = '".$db->escape($this->id())."'"
              . " AND subject = '".$db->escape($subject)."'"
@@ -466,6 +567,7 @@ abstract class Provider_OIDCBase implements ProviderInterface
         $res = $db->query($sql);
         if ($res && $db->num_rows($res) > 0) {
             $obj = $db->fetch_object($res);
+            $db->free($res);
             $upd = "UPDATE ".MAIN_DB_PREFIX."strongauth_idp_binding SET"
                  . " fk_user = ".(int) $userId.","
                  . " issuer = '".$db->escape($issuer)."',"
@@ -474,6 +576,9 @@ abstract class Provider_OIDCBase implements ProviderInterface
                  . " WHERE rowid = ".(int) $obj->rowid;
             $db->query($upd);
             return;
+        }
+        if ($res) {
+            $db->free($res);
         }
         $ins = "INSERT INTO ".MAIN_DB_PREFIX."strongauth_idp_binding"
              . " (fk_user, provider, subject, issuer, bound_at, last_used_at, raw_claims, entity)"
@@ -490,33 +595,66 @@ abstract class Provider_OIDCBase implements ProviderInterface
     }
 
     /**
-     * Look up + delete (consume) the challenge row for a given state.
-     * Also enforces a 10-minute TTL — challenges older than that are rejected.
+     * Look up + consume (mark used) the challenge row for a given state.
+     * The failure modes are told apart so the SSO error page can say WHAT
+     * failed, in the UI language:
+     *   - unknown state / wrong provider → null (caller throws "invalid")
+     *   - already consumed               → RuntimeException (replay: browser
+     *                                      refresh or back button)
+     *   - older than 10 minutes          → RuntimeException (expired)
+     *
+     * created_at goes through StrongAuth_Time (UTC): a bare strtotime() would
+     * read it in the server's local timezone and skew the TTL by the UTC offset,
+     * rejecting fresh sign-ins on non-UTC hosts.
      *
      * @return array{nonce:string, pkce_verifier:string, redirect_after:string, provider:string}|null
+     * @throws RuntimeException on replay or expiry
      */
     private function consumeChallenge(string $state): ?array
     {
-        global $db;
+        global $db, $langs;
         $sql = "SELECT rowid, nonce, pkce_verifier, redirect_after, provider, created_at, consumed_at"
              . " FROM ".MAIN_DB_PREFIX."strongauth_idp_challenge"
              . " WHERE state = '".$db->escape($state)."' LIMIT 1";
         $res = $db->query($sql);
         if (!$res || $db->num_rows($res) === 0) {
+            if ($res) {
+                $db->free($res);
+            }
             return null;
         }
         $row = $db->fetch_array($res);
+        $db->free($res);
         if (!empty($row['consumed_at'])) {
-            return null;        // already used → replay attack
+            // already used → replay attack (browser refresh / back button)
+            throw new RuntimeException($this->id().': '.$langs->trans('StrongAuthSsoStateReplayed'));
         }
-        $createdTs = strtotime($row['created_at']);
+        $createdTs = StrongAuth_Time::eventTs((string) $row['created_at']);
         if ($createdTs === false || (time() - $createdTs) > 600) {
-            return null;        // expired (10 min)
+            throw new RuntimeException($this->id().': '.$langs->trans('StrongAuthSsoStateExpired'));
         }
         if ($row['provider'] !== $this->id()) {
             return null;        // wrong provider for this state
         }
-        $db->query("UPDATE ".MAIN_DB_PREFIX."strongauth_idp_challenge SET consumed_at = '".$db->idate(gmdate('Y-m-d H:i:s'))."' WHERE rowid = ".(int) $row['rowid']);
+        // Single-use, atomically: "still unconsumed" is part of the UPDATE, so
+        // of two requests racing with the same state exactly one gets a row.
+        $upd = $db->query(
+            "UPDATE ".MAIN_DB_PREFIX."strongauth_idp_challenge"
+            ." SET consumed_at = '".StrongAuth_Time::sqlNow()."'"
+            ." WHERE rowid = ".(int) $row['rowid']
+            ." AND consumed_at IS NULL"
+        );
+        $affected = $upd ? (int) $db->affected_rows($upd) : 0;
+        if ($upd) {
+            $db->free($upd);
+        }
+        if (!$upd) {
+            dol_syslog($this->id().': consumeChallenge failed: '.$db->lasterror, LOG_ERR);
+            throw new RuntimeException($this->id().': '.$langs->trans('StrongAuthSsoStateInvalid'));
+        }
+        if ($affected !== 1) {
+            throw new RuntimeException($this->id().': '.$langs->trans('StrongAuthSsoStateReplayed'));
+        }
         return array(
             'nonce'          => $row['nonce'],
             'pkce_verifier'  => $row['pkce_verifier'],

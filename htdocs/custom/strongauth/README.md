@@ -49,6 +49,43 @@ additionally requires `strongauth->reset`.
 TOTP parameters (6 digits / 30 s / SHA-256 / ±1 step) are hard-coded and not
 admin-configurable by design.
 
+## Time handling (UTC)
+
+Every DATETIME the module writes is true UTC (`StrongAuth_Time::sqlNow()`),
+whatever the server timezone. Rows written by 1.0.4 and earlier hold *server
+local time*; they are not migrated. The first request after the update records
+`STRONGAUTH_TIME_CUTOVER` (`"<unix timestamp>:<server UTC offset in seconds>"`,
+entity 0) and the readers use it to interpret the pre-switch rows correctly
+(deadline columns through `sqlToTs()`, event columns through `eventTs()`). On
+a UTC host nothing changes; on a non-UTC host a timestamp shown right at the
+switch-over can be off by the UTC offset. Keep this constant while pre-switch
+rows exist.
+
+## Security notes
+
+- **The REST API (`/api/index.php`) does not go through 2FA.** API keys are a
+  separate credential: use per-user keys and IP restrictions.
+- The second factor covers interactive logins (local password and SSO). Every
+  entity that has users must have the module enabled (see above).
+- `strongauth->reset` is an administrator-equivalent right: it can reset the
+  2FA of any user, including entity-0 super-admins, and rotate the shared
+  master key. Grant it like `admin`.
+- Passkey is off by default (`STRONGAUTH_ALLOW_WEBAUTHN=0`) and needs a real
+  device to be validated. Set `STRONGAUTH_WEBAUTHN_RPID` explicitly when the
+  site is behind a host-rewriting proxy.
+- OIDC issuer and discovery URLs must be `https`.
+- A TOTP code that was just used is refused for the next 60–90 s ("code
+  already used", not counted as a failed attempt).
+- State-changing pages accept POST only, with the session token.
+
+## Updating a live site
+
+Upload in this order so that no request runs against a half-updated tree:
+`class/StrongAuth_Time.class.php` and `class/StrongAuth_BrowserBinding.class.php`
+(new files) first, then the other class files, then `lib/strongauth.lib.php`
+last (it loads the classes). SSO flows in progress at that moment must be
+restarted from the login page.
+
 ## Choosing IdP providers (email-trust comparison)
 
 Account identity is linked **by email**, so the effective security of an account
@@ -168,6 +205,8 @@ custom/strongauth/
 │   ├── StrongAuth_OIDCClient.class.php
 │   ├── StrongAuth_ProviderRegistry.class.php
 │   ├── StrongAuth_Entity.class.php            # multicompany entity resolution (pre-login)
+│   ├── StrongAuth_Time.class.php              # UTC storage + pre-switch row detection
+│   ├── StrongAuth_BrowserBinding.class.php    # binds an SSO state to the browser (login CSRF)
 │   ├── StrongAuth_WebauthnRepo.class.php
 │   ├── factor/FactorInterface.php
 │   ├── factor/Factor_TOTP.class.php
@@ -177,8 +216,7 @@ custom/strongauth/
 │   ├── provider/Provider_LocalPassword.class.php
 │   ├── provider/Provider_EntraID.class.php
 │   ├── provider/Provider_Google.class.php
-│   ├── provider/Provider_GenericOIDC.class.php
-│   └── provider/Provider_Apple.class.php
+│   └── provider/Provider_GenericOIDC.class.php
 ├── views/
 │   ├── factor_enroll.php             # TOTP wizard (works pre-login in forced mode)
 │   ├── factor_manage.php
@@ -224,8 +262,9 @@ TOTP secrets and bindings are preserved for re-enabling later.
 
 **Master key loss** — `STRONGAUTH_TOTP_ENC_KEY` (llx_const, **entity 0**) is
 not recoverable: every TOTP secret and IdP client secret must be re-enrolled.
-Back it up (and note the rotation button on the setup page re-encrypts but
-does not archive — keep your own copy).
+Back it up (and note the rotation button on the setup page re-encrypts every
+TOTP secret AND every SSO provider secret across all companies, but does not
+archive the old key — keep your own copy).
 
 ### Where things are
 
@@ -239,15 +278,15 @@ does not archive — keep your own copy).
 
 ## Status
 
-All authentication paths are implemented and audited (2026-09-17):
+All authentication paths are implemented and audited (last full review
+2026-12-18, v1.0.6):
 
 | Component | Status |
 |---|---|
 | Module skeleton, AES-256-GCM crypto, TOTP factor, local-password provider, hooks, setup page | ✅ |
 | Backup codes, enrollment wizard (incl. pre-login forced mode), management UI, audit log | ✅ |
-| SSO: Entra ID, Google, Apple, generic OIDC + native login-pipeline integration | ✅ |
+| SSO: Entra ID, Google, generic OIDC + native login-pipeline integration | ✅ |
 | Passkey (WebAuthn/FIDO2) for internal users — 3-layer restriction | ✅ |
-| totp2fa migration (explicit, opt-in) | ✅ |
 
 ## License
 

@@ -28,32 +28,53 @@ if (empty($user->rights->strongauth->reset)) {
 $langs->load('strongauth@strongauth');
 $langs->load('admin');
 
-$action = GETPOST('action', 'aZ09');
-$edit   = GETPOST('edit', 'alphanohtml');
-$add    = GETPOST('add', 'alphanohtml');
+// A parameter sent as an array ("label[]=x") must never reach the SQL layer as an array.
+$stringParam = static function (string $key, string $check): string {
+    $value = GETPOST($key, $check);
+    return is_string($value) ? $value : '';
+};
+$action = $stringParam('action', 'aZ09');
+$edit   = $stringParam('edit', 'alphanohtml');
+$add    = $stringParam('add', 'alphanohtml');
 
-// All state-changing actions require the CSRF token (defense-in-depth on top
-// of main.inc.php's automatic check).
-if (in_array($action, array('save', 'delete', 'test'), true)) {
-    if (!isset($_SESSION['token']) || GETPOST('token', 'alpha') !== $_SESSION['token']) {
-        accessforbidden('CSRF check failed');
-    }
+// All state-changing actions are POST and require the CSRF token (defense-in-depth
+// on top of main.inc.php's automatic check).
+if (in_array($action, array('save', 'delete', 'test'), true)
+    && ($_SERVER['REQUEST_METHOD'] !== 'POST' || !isset($_SESSION['token']) || GETPOST('token', 'alpha') !== $_SESSION['token'])) {
+    accessforbidden('CSRF check failed');
 }
 
 if ($action === 'save') {
-    $provider = GETPOST('provider', 'alphanohtml');
+    $provider = $stringParam('provider', 'alphanohtml');
     if (!in_array($provider, array('entra', 'google', 'oidc'), true)) {
         setEventMessage('Invalid provider id', 'errors');
     } else {
-        $rowid        = (int) GETPOST('rowid', 'int');
-        $label        = GETPOST('label', 'nohtml');
-        $clientId     = GETPOST('client_id', 'alphanohtml');
-        $clientSecret = trim((string) GETPOST('client_secret', 'password'));   // plaintext from form, never altered
-        $issuer       = GETPOST('issuer', 'alphanohtml');
-        $tenantId     = GETPOST('tenant_id', 'alphanohtml');
-        $scopes       = GETPOST('scopes', 'alphanohtml') ?: 'openid email profile';
+        $rowid        = GETPOSTINT('rowid');
+        $label        = $stringParam('label', 'nohtml');
+        $clientId     = $stringParam('client_id', 'alphanohtml');
+        $clientSecret = trim($stringParam('client_secret', 'password'));   // plaintext from form, never altered
+        $issuer       = $stringParam('issuer', 'alphanohtml');
+        $tenantId     = $stringParam('tenant_id', 'alphanohtml');
+        $scopes       = $stringParam('scopes', 'alphanohtml') ?: 'openid email profile';
         $enabled      = GETPOSTINT('enabled') ? 1 : 0;
         $autoProvision= GETPOSTINT('auto_provision') ? 1 : 0;
+
+        // One row per provider per company (unique key): "adding" a provider
+        // that is already configured updates that row instead of failing on
+        // the key.
+        if ($rowid <= 0) {
+            $dupRes = $db->query(
+                "SELECT rowid FROM ".MAIN_DB_PREFIX."strongauth_idp_config"
+                ." WHERE provider = '".$db->escape($provider)."' AND entity = ".(int) $conf->entity
+            );
+            $dupRow = ($dupRes ? $db->fetch_object($dupRes) : null);
+            if ($dupRes) {
+                $db->free($dupRes);
+            }
+            if ($dupRow) {
+                $rowid = (int) $dupRow->rowid;
+            }
+        }
 
         // Entra secret VALUES are ~40 random characters; a bare GUID is always
         // the Secret ID column, which Microsoft rejects with AADSTS7000215.
@@ -62,58 +83,96 @@ if ($action === 'save') {
 
         if ($looksLikeSecretId) {
             setEventMessage($langs->trans('StrongAuthIdpSecretLooksLikeId'), 'errors');
+        } elseif ($issuer !== ''
+            && (strtolower((string) parse_url($issuer, PHP_URL_SCHEME)) !== 'https' || parse_url($issuer, PHP_URL_HOST) === null)) {
+            // The OIDC client refuses anything but https (the client secret and
+            // the authorization code travel to this issuer): tell the
+            // administrator now instead of failing at the first sign-in.
+            setEventMessage($langs->trans('StrongAuthIdpIssuerNotHttps'), 'errors');
         } else {
-            $secretEnc = '';
-            if ($clientSecret !== '') {
-                $secretEnc = StrongAuth_Crypto::encrypt($clientSecret);
-            }
-
-            $now = $db->idate(gmdate('Y-m-d H:i:s'));
+            // An UPDATE that matches no row reports success without saving
+            // anything: the row to edit must exist in THIS company.
+            $owned = true;
             if ($rowid > 0) {
-                // Update. Only re-encrypt if a new value was provided.
-                $sets = array(
-                    "label = '".$db->escape($label)."'",
-                    "client_id = '".$db->escape($clientId)."'",
-                    "issuer = '".$db->escape($issuer)."'",
-                    "tenant_id = '".$db->escape($tenantId)."'",
-                    "scopes = '".$db->escape($scopes)."'",
-                    "enabled = ".(int) $enabled,
-                    "auto_provision = ".(int) $autoProvision,
-                    "updated_at = '".$now."'",
+                $chk = $db->query(
+                    "SELECT rowid FROM ".MAIN_DB_PREFIX."strongauth_idp_config"
+                    ." WHERE rowid = ".(int) $rowid." AND entity = ".(int) $conf->entity
                 );
-                if ($secretEnc !== '')     { $sets[] = "client_secret_enc = '".$db->escape($secretEnc)."'"; }
-                $sql = "UPDATE ".MAIN_DB_PREFIX."strongauth_idp_config SET ".implode(', ', $sets)
-                     . " WHERE rowid = ".(int) $rowid
-                     . " AND entity = ".(int) $conf->entity;
-                $db->query($sql);
-            } else {
-                $sql = "INSERT INTO ".MAIN_DB_PREFIX."strongauth_idp_config"
-                     . " (provider, label, client_id, client_secret_enc, issuer, tenant_id,"
-                     . "  scopes, enabled, auto_provision, created_at, updated_at, entity)"
-                     . " VALUES ("
-                     ."'".$db->escape($provider)."',"
-                     ."'".$db->escape($label)."',"
-                     ."'".$db->escape($clientId)."',"
-                     ."'".$db->escape($secretEnc)."',"
-                     ."'".$db->escape($issuer)."',"
-                     ."'".$db->escape($tenantId)."',"
-                     ."'".$db->escape($scopes)."',"
-                     .(int) $enabled.","
-                     .(int) $autoProvision.","
-                     ."'".$now."',"
-                     ."'".$now."',"
-                     .(int) $conf->entity.")";
-                $db->query($sql);
+                $owned = (bool) ($chk && $db->num_rows($chk) > 0);
+                if ($chk) {
+                    $db->free($chk);
+                }
             }
-            setEventMessage($langs->trans('StrongAuthIdpSaved'));
+            if (!$owned) {
+                accessforbidden('Cross-entity access denied');
+            }
+            $saved = false;
+            $saveError = '';
+            try {
+                $secretEnc = '';
+                if ($clientSecret !== '') {
+                    $secretEnc = StrongAuth_Crypto::encrypt($clientSecret);
+                }
 
-            // Corporate deployments must pin a dedicated tenant: with 'common' or
-            // 'consumers' any personal Microsoft account can reach the app and
-            // email linking trusts whatever the IdP asserts.
-            if ($provider === 'entra') {
-                $tenantWarn = trim($tenantId);
-                if ($tenantWarn === '' || in_array(strtolower($tenantWarn), array('common', 'consumers', 'organizations'), true)) {
-                    setEventMessage($langs->trans('StrongAuthIdpWarnTenant'), 'warnings');
+                $now = StrongAuth_Time::sqlNow();
+                if ($rowid > 0) {
+                    // Update. Only re-encrypt if a new value was provided.
+                    $sets = array(
+                        "label = '".$db->escape($label)."'",
+                        "client_id = '".$db->escape($clientId)."'",
+                        "issuer = '".$db->escape($issuer)."'",
+                        "tenant_id = '".$db->escape($tenantId)."'",
+                        "scopes = '".$db->escape($scopes)."'",
+                        "enabled = ".(int) $enabled,
+                        "auto_provision = ".(int) $autoProvision,
+                        "updated_at = '".$now."'",
+                    );
+                    if ($secretEnc !== '')     { $sets[] = "client_secret_enc = '".$db->escape($secretEnc)."'"; }
+                    $sql = "UPDATE ".MAIN_DB_PREFIX."strongauth_idp_config SET ".implode(', ', $sets)
+                         . " WHERE rowid = ".(int) $rowid
+                         . " AND entity = ".(int) $conf->entity;
+                } else {
+                    $sql = "INSERT INTO ".MAIN_DB_PREFIX."strongauth_idp_config"
+                         . " (provider, label, client_id, client_secret_enc, issuer, tenant_id,"
+                         . "  scopes, enabled, auto_provision, created_at, updated_at, entity)"
+                         . " VALUES ("
+                         ."'".$db->escape($provider)."',"
+                         ."'".$db->escape($label)."',"
+                         ."'".$db->escape($clientId)."',"
+                         ."'".$db->escape($secretEnc)."',"
+                         ."'".$db->escape($issuer)."',"
+                         ."'".$db->escape($tenantId)."',"
+                         ."'".$db->escape($scopes)."',"
+                         .(int) $enabled.","
+                         .(int) $autoProvision.","
+                         ."'".$now."',"
+                         ."'".$now."',"
+                         .(int) $conf->entity.")";
+                }
+                $saved = (bool) $db->query($sql);
+                if (!$saved) {
+                    $saveError = (string) $db->lasterror;
+                }
+            } catch (Throwable $e) {
+                // No usable master key, or a database failure: report it instead of
+                // dying with a fatal page (or worse, claiming the provider was saved).
+                $saveError = $e->getMessage();
+            }
+
+            if (!$saved) {
+                dol_syslog('idp_setup: provider "'.$provider.'" was not saved: '.$saveError, LOG_ERR);
+                setEventMessage($langs->trans('StrongAuthIdpSaveFailed'), 'errors');
+            } else {
+                setEventMessage($langs->trans('StrongAuthIdpSaved'));
+
+                // Corporate deployments must pin a dedicated tenant: with 'common' or
+                // 'consumers' any personal Microsoft account can reach the app and
+                // email linking trusts whatever the IdP asserts.
+                if ($provider === 'entra') {
+                    $tenantWarn = trim($tenantId);
+                    if ($tenantWarn === '' || in_array(strtolower($tenantWarn), array('common', 'consumers', 'organizations'), true)) {
+                        setEventMessage($langs->trans('StrongAuthIdpWarnTenant'), 'warnings');
+                    }
                 }
             }
         }
@@ -123,21 +182,25 @@ if ($action === 'save') {
 }
 
 if ($action === 'delete') {
-    $rowid = (int) GETPOST('rowid', 'int');
+    $rowid = GETPOSTINT('rowid');
     if ($rowid > 0) {
-        $db->query(
+        if ($db->query(
             "DELETE FROM ".MAIN_DB_PREFIX."strongauth_idp_config"
             ." WHERE rowid = ".(int) $rowid
             ." AND entity = ".(int) $conf->entity
-        );
-        setEventMessage($langs->trans('StrongAuthIdpDeleted'));
+        )) {
+            setEventMessage($langs->trans('StrongAuthIdpDeleted'));
+        } else {
+            dol_syslog('idp_setup: provider rowid '.$rowid.' was not deleted: '.$db->lasterror, LOG_ERR);
+            setEventMessage($langs->trans('StrongAuthIdpSaveFailed'), 'errors');
+        }
     }
     header('Location: '.$_SERVER['PHP_SELF']);
     exit;
 }
 
 if ($action === 'test') {
-    $rowid = (int) GETPOST('rowid', 'int');
+    $rowid = GETPOSTINT('rowid');
     $cfg = null;
     if ($rowid > 0) {
         $res = $db->query("SELECT * FROM ".MAIN_DB_PREFIX."strongauth_idp_config WHERE rowid = ".(int) $rowid." AND entity = ".(int) $conf->entity);
@@ -153,7 +216,10 @@ if ($action === 'test') {
                 throw new RuntimeException('No issuer URL to test');
             }
             $doc = $client->discovery($issuer);
-            setEventMessage($langs->trans('StrongAuthIdpTestOk', $doc['issuer'] ?? $issuer, $doc['authorization_endpoint'] ?? '?'), 'mesgs');
+            // setEventMessage() does not escape: the discovery document and the
+            // remote error text come over the network and go out escaped.
+            $text = static function ($v): string { return dol_escape_htmltag(is_string($v) ? $v : ''); };
+            setEventMessage($langs->trans('StrongAuthIdpTestOk', $text($doc['issuer'] ?? $issuer), $text($doc['authorization_endpoint'] ?? '?')), 'mesgs');
 
             // The discovery document is public: it says nothing about the
             // credentials. For Entra, also ask the token endpoint for an
@@ -174,22 +240,22 @@ if ($action === 'test') {
                         ));
                         setEventMessage($langs->trans('StrongAuthIdpTestSecretOk'), 'mesgs');
                     } catch (Throwable $e) {
-                        $err = $e->getMessage();
+                        $err = (string) $e->getMessage();
                         if (strpos($err, 'AADSTS7000215') !== false || strpos($err, 'AADSTS7000222') !== false) {
                             // Invalid / expired client secret
-                            setEventMessage($langs->trans('StrongAuthIdpTestSecretInvalid', $err), 'errors');
+                            setEventMessage($langs->trans('StrongAuthIdpTestSecretInvalid', $text($err)), 'errors');
                         } elseif (strpos($err, 'AADSTS700016') !== false) {
                             // Application (client) ID unknown in this tenant
-                            setEventMessage($langs->trans('StrongAuthIdpTestAppNotFound', $err), 'errors');
+                            setEventMessage($langs->trans('StrongAuthIdpTestAppNotFound', $text($err)), 'errors');
                         } else {
                             // Credentials accepted, token refused (e.g. consent)
-                            setEventMessage($langs->trans('StrongAuthIdpTestSecretOther', $err), 'warnings');
+                            setEventMessage($langs->trans('StrongAuthIdpTestSecretOther', $text($err)), 'warnings');
                         }
                     }
                 }
             }
         } catch (Throwable $e) {
-            setEventMessage($langs->trans('StrongAuthIdpTestFailed', $e->getMessage()), 'errors');
+            setEventMessage($langs->trans('StrongAuthIdpTestFailed', dol_escape_htmltag($e->getMessage())), 'errors');
         }
     }
     header('Location: '.$_SERVER['PHP_SELF']);
@@ -283,7 +349,7 @@ print '<td>'.$langs->trans('StrongAuthEnabled').'</td>';
 print '<td>'.$langs->trans('StrongAuthActions').'</td>';
 print '</tr>';
 $anyRow = false;
-while ($obj = $db->fetch_object($res)) {
+while ($res && ($obj = $db->fetch_object($res))) {
     $anyRow = true;
     print '<tr class="oddeven">';
     print '<td>'.dol_escape_htmltag(($providerMeta[$obj->provider]['title'] ?? $obj->provider).($obj->label ? ' — '.$obj->label : '')).'</td>';
@@ -296,18 +362,21 @@ while ($obj = $db->fetch_object($res)) {
     print '<form method="POST" action="'.dol_escape_htmltag($self).'" style="display:inline">';
     print '<input type="hidden" name="action" value="test">';
     print '<input type="hidden" name="rowid" value="'.(int) $obj->rowid.'">';
-    print '<input type="hidden" name="token" value="'.dol_escape_htmltag($_SESSION['token']).'">';
+    print '<input type="hidden" name="token" value="'.dol_escape_htmltag(newToken()).'">';
     print '<button type="submit" class="button">'.$langs->trans('StrongAuthTest').'</button>';
     print '</form> ';
     print '<form method="POST" action="'.dol_escape_htmltag($self).'" style="display:inline">';
     print '<input type="hidden" name="action" value="delete">';
     print '<input type="hidden" name="rowid" value="'.(int) $obj->rowid.'">';
-    print '<input type="hidden" name="token" value="'.dol_escape_htmltag($_SESSION['token']).'">';
-    print '<button type="submit" class="button" onclick="return confirm(\''.$langs->trans('StrongAuthIdpDeleteConfirm').'\')">'
+    print '<input type="hidden" name="token" value="'.dol_escape_htmltag(newToken()).'">';
+    print '<button type="submit" class="button" onclick="return confirm(\''.dol_escape_js($langs->transnoentities('StrongAuthIdpDeleteConfirm')).'\')">'
         .$langs->trans('Delete').'</button>';
     print '</form>';
     print '</td>';
     print '</tr>';
+}
+if ($res) {
+    $db->free($res);
 }
 print '</table>';
 if (!$anyRow) {
@@ -325,7 +394,7 @@ if ($wizardProvider === '') {
         print '<tr class="oddeven">';
         print '<td class="nowrap"><b>'.dol_escape_htmltag($meta['title']).'</b></td>';
         print '<td class="right">';
-        print '<a class="button" href="'.dol_escape_htmltag($_SERVER['PHP_SELF'].'?add='.$pid).'">'
+        print '<a class="button" href="'.dol_escape_htmltag($_SERVER['PHP_SELF'].'?add='.urlencode($pid)).'">'
             .dol_escape_htmltag($langs->trans('StrongAuthIdpStartSetup')).'</a>';
         print '</td></tr>';
     }
@@ -383,7 +452,7 @@ if ($wizardProvider === '') {
 
     // ---- Step 2: paste the issued credentials ----
     print '<br><div class="titre">'.$langs->trans('StrongAuthIdpStep2').'</div>';
-    print '<form method="POST" action="'.$_SERVER['PHP_SELF'].'">';
+    print '<form method="POST" action="'.dol_escape_htmltag($_SERVER['PHP_SELF']).'">';
     print '<input type="hidden" name="token" value="'.newToken().'">';
     print '<input type="hidden" name="action" value="save">';
     print '<input type="hidden" name="provider" value="'.dol_escape_htmltag($wizardProvider).'">';

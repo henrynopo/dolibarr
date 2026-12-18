@@ -47,25 +47,32 @@ function check_user_password_strongauth_sso($usertotest, $passwordtotest, $entit
         return '';
     }
     $row = $db->fetch_object($res);
+    $db->free($res);
 
-    // Replay / expiry / disabled-user checks.
-    if (!empty($row->consumed_at)) {
-        return '';
+    // Replay / expiry / disabled-user checks. expires_at is a UTC string: it
+    // must be parsed as UTC whatever the server timezone (StrongAuth_Time).
+    $login = '';
+    if (empty($row->consumed_at) && (int) $row->statut === 1) {
+        require_once __DIR__.'/../../lib/strongauth.lib.php';
+        if (!StrongAuth_Time::isPast($row->expires_at)) {
+            // Consume the row so the token is single-use. "Still unconsumed"
+            // is part of the UPDATE and the affected row is counted: when two
+            // requests race with the same cookie, exactly one gets the login.
+            $upd = $db->query(
+                "UPDATE ".MAIN_DB_PREFIX."strongauth_sso_session"
+                ." SET consumed_at = '".StrongAuth_Time::sqlNow()."'"
+                ." WHERE rowid = ".(int) $row->rowid
+                ." AND consumed_at IS NULL"
+            );
+            $consumed = $upd && (int) $db->affected_rows($upd) === 1;
+            if ($upd) {
+                $db->free($upd);
+            }
+            if ($consumed) {
+                $login = $row->login;
+            }
+        }
     }
-    if (strtotime($row->expires_at) < time()) {
-        return '';
-    }
-    if ($row->statut != 1) {
-        return '';
-    }
-
-    // Consume the row so the token is single-use.
-    $db->query(
-        "UPDATE ".MAIN_DB_PREFIX."strongauth_sso_session"
-        ." SET consumed_at = '".$db->idate(gmdate('Y-m-d H:i:s'))."'"
-        ." WHERE rowid = ".(int) $row->rowid
-        ." AND consumed_at IS NULL"
-    );
 
     // The one-time cookie has served its purpose — drop it from the browser.
     if (PHP_VERSION_ID >= 70300) {
@@ -74,5 +81,5 @@ function check_user_password_strongauth_sso($usertotest, $passwordtotest, $entit
         setcookie('strongauth_sso', '', time() - 3600, '/');
     }
 
-    return $row->login;
+    return $login;
 }

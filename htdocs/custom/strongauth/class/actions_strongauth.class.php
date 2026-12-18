@@ -335,11 +335,11 @@ JS;
     // has been set and inside an open DB transaction. When a factor is
     // missing or wrong we MUST (in this order):
     //   1. $db->rollback()  — abort Dolibarr's login transaction
-    //   2. session_reset()  — discard the in-memory session writes of this
-    //                         request (incl. dol_login), reloading the state
-    //                         from storage. Without this the next request
-    //                         would resume as fully authenticated and skip
-    //                         the second factor entirely.
+    //   2. discardAuthenticatedSession() — drop "dol_login", then discard
+    //                         the in-memory session writes of this request by
+    //                         reloading the state from storage. Without this
+    //                         the next request would resume as fully
+    //                         authenticated and skip the second factor entirely.
     //   3. set our pending markers (they survive because they are written
     //                         AFTER the reset)
     //   4. redirect to the login page
@@ -349,21 +349,51 @@ JS;
 
     public function afterLogin($parameters, &$object, &$action, $hookmanager)
     {
-        global $conf, $user, $langs, $db;
-
         if (!is_object($object) || empty($object->id)) {
             return 0;
         }
-        $userId    = (int) $object->id;
-        $username  = GETPOST('username', 'alphanohtml');
+        $parameters = is_array($parameters) ? $parameters : array();
 
-        // Recently-enrolled marker (set by the enrollment wizard after the user
-        // proved a live code in the same session). Honored for a short window only.
-        $passedAt = $_SESSION['strongauth_2fa_passed'][$userId] ?? 0;
-        if ($passedAt && (time() - (int) $passedAt) < self::ENROLL_PASS_TTL) {
-            return 0;
+        // Nothing may escape this hook. Dolibarr has already written "dol_login" into the
+        // session and PHP saves the session even when the script dies on an uncaught error,
+        // so a Throwable leaving this method would hand out a fully authenticated session
+        // with no second factor. Any unexpected failure therefore refuses the login.
+        try {
+            return $this->enforceSecondFactor($parameters, $object);
+        } catch (Throwable $e) {
+            dol_syslog('strongauth afterLogin: login refused, unexpected '.get_class($e).': '.$e->getMessage(), LOG_ERR);
+            $this->abortLoginTransaction();
+            try {
+                StrongAuth_Audit::log($this->db, (int) $object->id, null,
+                    StrongAuth_Audit::EVENT_LOGIN_FAIL_2FA, 'error', 'refused: '.get_class($e));
+            } catch (Throwable $ignored) {
+                // The refusal below must happen whatever happens here.
+            }
+            $this->bounceToLogin($object, 'StrongAuth2FAUnavailable', true);
+            return -1;
         }
-        unset($_SESSION['strongauth_2fa_passed'][$userId]);
+    }
+
+    /**
+     * Second-factor policy for a primary identity Dolibarr has just authenticated.
+     * Runs inside Dolibarr's login transaction, after "dol_login" was stored in the session.
+     *
+     * @param	array	$parameters	Hook parameters ('dol_authmode')
+     * @param	User	$object		User whose primary authentication just succeeded
+     * @return	integer				0 = the login may proceed. Every refusal redirects and exits.
+     */
+    private function enforceSecondFactor(array $parameters, $object): int
+    {
+        global $conf, $user, $langs, $db;
+
+        $userId    = (int) $object->id;
+        $username  = self::requestString('username');
+
+        // Factor inputs are taken as plain strings only. An array (strongauth_totp[]=1)
+        // would throw a TypeError inside the typed factor API, so it counts as no input.
+        $totpInput     = self::postString('strongauth_totp');
+        $backupInput   = self::postString('strongauth_backupcode');
+        $webauthnInput = self::postString('strongauth_webauthn');
 
         // ============== Resolve path ==============
         $orchestrator = new StrongAuth_Orchestrator($this->db);
@@ -392,11 +422,12 @@ JS;
         if ($path['primary'] === 'entra' && !( !empty($object->admin) && $breakGlassOn )) {
             $authmode = (string) ($parameters['dol_authmode'] ?? '');
             if ($authmode !== 'strongauth_sso') {
-                StrongAuth_Audit::log($this->db, $userId,
-                    $username !== '' ? $username : null,
-                    StrongAuth_Audit::EVENT_LOGIN_FAIL_PASSWORD, 'local',
-                    'internal-domain user attempted password login (authmode='.$authmode.')');
-                $this->rejectLogin($object, 'StrongAuthUseEntraIdInstead');
+                $this->rejectLogin($object, 'StrongAuthUseEntraIdInstead', array(
+                    'event'    => StrongAuth_Audit::EVENT_LOGIN_FAIL_PASSWORD,
+                    'method'   => 'local',
+                    'username' => $username !== '' ? $username : null,
+                    'detail'   => 'internal-domain user attempted password login (authmode='.$authmode.')',
+                ));
                 return -1;
             }
         }
@@ -429,18 +460,35 @@ JS;
 
         // ============== Lockout ==============
         if (StrongAuth_Lockout::isLocked($this->db, $userId)) {
-            StrongAuth_Audit::log($this->db, $userId,
-                $username !== '' ? $username : null,
-                StrongAuth_Audit::EVENT_LOGIN_LOCKED, $path['primary']);
-            $this->failSecondFactor($object, 'StrongAuth2FALocked');
+            $this->rejectLogin($object, 'StrongAuth2FALocked', array(
+                'event'    => StrongAuth_Audit::EVENT_LOGIN_LOCKED,
+                'method'   => $path['primary'],
+                'username' => $username !== '' ? $username : null,
+                'detail'   => null,
+            ));
             return -1;
         }
+
+        // ============== Second factor passed in this session, a moment ago ==============
+        // Set after a factor was verified here, or by the enrollment wizard once
+        // the user proved a live code, so that the password re-POST that follows
+        // is not asked again. Honored for a short window only, and only here:
+        // after the audit entry, the IdP policy and the lockout, none of which
+        // it was ever meant to wave through. Nor on a path that must enroll
+        // first: the marker then proves a factor that no longer exists.
+        $passedAt = $_SESSION['strongauth_2fa_passed'][$userId] ?? 0;
+        if (empty($path['must_enroll_totp']) && $passedAt && (time() - (int) $passedAt) < self::ENROLL_PASS_TTL) {
+            return 0;
+        }
+        unset($_SESSION['strongauth_2fa_passed'][$userId]);
 
         // ============== Device-trust bypass ==============
         // If the user has marked this browser as trusted AND their current 2FA
         // path would otherwise need a code, we skip it. SSO paths NEVER honor
-        // device trust — the IdP itself is the second factor.
-        if (!empty($path['allow_device_trust'])
+        // device trust — the IdP itself is the second factor. Nor does a path
+        // that must enroll first: trust was granted for a factor that is gone.
+        if (empty($path['must_enroll_totp'])
+            && !empty($path['allow_device_trust'])
             && StrongAuth_DeviceTrust::verify($userId)) {
             $_SESSION['strongauth_2fa_passed'][$userId] = time();
             StrongAuth_Audit::log($this->db, $userId, null,
@@ -450,8 +498,8 @@ JS;
 
         // ============== Factor choice ==============
         if ($path['factor_strategy'] === 'factor_choice') {
-            if (empty($_POST['strongauth_factor_choice']) && empty($_POST['strongauth_totp'])
-                && empty($_POST['strongauth_backupcode']) && empty($_POST['strongauth_webauthn'])) {
+            if (empty($_POST['strongauth_factor_choice']) && $totpInput === ''
+                && $backupInput === '' && $webauthnInput === '') {
                 $this->requireFactor($object, $path);
                 return -1;
             }
@@ -469,70 +517,60 @@ JS;
         //   - strongauth_backupcode   (recovery code)
         //   - strongauth_webauthn     (Passkey assertion JSON — filled by the
         //                              login-page script after navigator.credentials.get)
-        if (empty($_POST['strongauth_totp'])
-            && empty($_POST['strongauth_backupcode'])
-            && empty($_POST['strongauth_webauthn'])) {
+        if ($totpInput === '' && $backupInput === '' && $webauthnInput === '') {
             $this->requireFactor($object, $path);
             return -1;
         }
 
-        $verified   = false;
-        $factorUsed = null;
+        $verified    = false;
+        $factorUsed  = null;
+        $triedFactor = null;   // factor to report when the answer is refused
+        $alreadyUsed = false;  // the TOTP was valid, but had just been accepted
 
-        if (!empty($_POST['strongauth_totp'])) {
+        if ($totpInput !== '') {
             $factor = new Factor_TOTP();
-            if ($factor->verify($userId, $_POST['strongauth_totp'])) {
+            if ($factor->verify($userId, $totpInput)) {
                 $verified = true;
                 $factorUsed = 'totp';
-            } elseif ((new Factor_BackupCode())->verify($userId, $_POST['strongauth_totp'])) {
+            } elseif ((new Factor_BackupCode())->verify($userId, $totpInput)) {
                 // The login box doubles as backup-code entry (there is no
                 // second input on the login page) — a wrong TOTP may be a
                 // valid backup code.
                 $verified = true;
                 $factorUsed = 'backupcode';
             } else {
-                StrongAuth_Audit::log($this->db, $userId, null,
-                    StrongAuth_Audit::EVENT_LOGIN_FAIL_2FA, 'totp');
-                StrongAuth_Lockout::recordFailure($this->db, $userId);
+                $triedFactor = 'totp';
+                $alreadyUsed = $factor->lastRefusalWasReplay;
             }
-        } elseif (!empty($_POST['strongauth_backupcode'])) {
+        } elseif ($backupInput !== '') {
             $factor = new Factor_BackupCode();
-            if ($factor->verify($userId, $_POST['strongauth_backupcode'])) {
+            if ($factor->verify($userId, $backupInput)) {
                 $verified = true;
                 $factorUsed = 'backupcode';
             } else {
-                StrongAuth_Audit::log($this->db, $userId, null,
-                    StrongAuth_Audit::EVENT_LOGIN_FAIL_2FA, 'backupcode');
-                StrongAuth_Lockout::recordFailure($this->db, $userId);
+                $triedFactor = 'backupcode';
             }
-        } elseif (!empty($_POST['strongauth_webauthn'])) {
+        } else {
             $factor = new Factor_WebAuthn();
             // Defense-in-depth: the pending path must actually offer webauthn
             // (external users never do, regardless of what they registered).
             if (!in_array('webauthn', $path['available_factors'], true)) {
-                StrongAuth_Audit::log($this->db, $userId, null,
-                    StrongAuth_Audit::EVENT_LOGIN_FAIL_2FA, 'webauthn',
-                    'passkey presented but not in available_factors');
-                StrongAuth_Lockout::recordFailure($this->db, $userId);
-                $verified = false;
-            } elseif ($factor->verify($userId, $_POST['strongauth_webauthn'])) {
+                $this->refuseSecondFactor($object, 'webauthn', 'passkey presented but not in available_factors');
+                return -1;
+            }
+            if ($factor->verify($userId, $webauthnInput)) {
                 $verified = true;
                 $factorUsed = 'webauthn';
             } else {
-                StrongAuth_Audit::log($this->db, $userId, null,
-                    StrongAuth_Audit::EVENT_LOGIN_FAIL_2FA, 'webauthn');
-                StrongAuth_Lockout::recordFailure($this->db, $userId);
+                $triedFactor = 'webauthn';
             }
         }
 
         if (!$verified) {
-            if (StrongAuth_Lockout::isLocked($this->db, $userId)) {
-                StrongAuth_Audit::log($this->db, $userId, null,
-                    StrongAuth_Audit::EVENT_LOGIN_LOCKED, $factorUsed);
-                $this->failSecondFactor($object, 'StrongAuth2FALocked');
-            } else {
-                $this->failSecondFactor($object);
-            }
+            // A code that was valid a moment ago is not a wrong guess: said so,
+            // and not counted towards the lockout.
+            $this->refuseSecondFactor($object, $triedFactor, $alreadyUsed ? 'code already used' : null,
+                !$alreadyUsed, $alreadyUsed ? 'StrongAuthCodeAlreadyUsed' : null);
             return -1;
         }
 
@@ -624,51 +662,178 @@ JS;
      */
     private function requireFactor($user, array $path): void
     {
-        $this->db->rollback();
-        session_reset();
+        $this->abortLoginTransaction();
+        $this->discardAuthenticatedSession();
         $entity = $this->rememberPendingEntity();
         $_SESSION['strongauth_pending_2fa_userid'] = (int) $user->id;
         $_SESSION['strongauth_pending_path']       = $path;
-        $_SESSION['username']                      = GETPOST('username', 'alphanohtml');
+        $_SESSION['username']                      = self::requestString('username');
         $_SESSION['dol_loginmesg']                 = '';
         header('Location: '.StrongAuth_Entity::url(DOL_URL_ROOT.'/index.php', $entity));
         exit;
     }
 
-    /** Same abort, used when a presented factor was wrong or the account is locked. */
-    private function failSecondFactor($user, string $errorKey = 'StrongAuth2FAFailed'): void
+    /**
+     * Refuse a wrong second factor: audit it, count it towards the lockout, and
+     * send the user back to the login page (still in the 2FA-pending state).
+     *
+     * The login is refused BEFORE the failure is recorded. Everything written inside
+     * Dolibarr's login transaction disappears with the rollback that refuses the
+     * login — failure counter and audit rows included — so the order here is
+     * rollback first, bookkeeping second.
+     *
+     * @param	User		$user			User whose factor was refused
+     * @param	string|null	$triedFactor	Audit label of the factor that was tried
+     * @param	string|null	$detail			Optional audit detail
+     * @param	boolean		$countFailure	False to leave the lockout counter alone
+     * @param	string|null	$messageKey		Message shown instead of the "invalid code" one
+     * @return	void
+     */
+    private function refuseSecondFactor($user, ?string $triedFactor, ?string $detail = null, bool $countFailure = true, ?string $messageKey = null): void
     {
-        $this->db->rollback();
-        session_reset();
-        $entity = $this->rememberPendingEntity();
-        $_SESSION['strongauth_pending_2fa_userid'] = (int) $user->id;
-        $_SESSION['strongauth_2fa_error']          = $errorKey;
-        $_SESSION['username']                      = GETPOST('username', 'alphanohtml');
-        header('Location: '.StrongAuth_Entity::url(DOL_URL_ROOT.'/index.php', $entity));
-        exit;
+        $userId = (int) $user->id;
+        $locked = false;
+
+        $this->abortLoginTransaction();
+        try {
+            StrongAuth_Audit::log($this->db, $userId, null,
+                StrongAuth_Audit::EVENT_LOGIN_FAIL_2FA, $triedFactor ?? 'none', $detail);
+            if ($countFailure) {
+                StrongAuth_Lockout::recordFailure($this->db, $userId);
+                $locked = StrongAuth_Lockout::isLocked($this->db, $userId);
+                if ($locked) {
+                    StrongAuth_Audit::log($this->db, $userId, null,
+                        StrongAuth_Audit::EVENT_LOGIN_LOCKED, $triedFactor ?? 'none');
+                }
+            }
+        } catch (Throwable $e) {
+            dol_syslog('strongauth: could not record the refused second factor: '.$e->getMessage(), LOG_ERR);
+        }
+        $this->bounceToLogin($user, $messageKey ?? ($locked ? 'StrongAuth2FALocked' : 'StrongAuth2FAFailed'), true);
     }
 
     /**
-     * Reject the login WITHOUT entering the 2FA-pending state. Used for
-     * policy refusals (e.g. internal-domain user on a password login): the
-     * login page shows the error message and the SSO buttons, but NOT the
-     * 6-digit code input.
+     * Reject the login WITHOUT entering the 2FA-pending state. Used for policy
+     * refusals (e.g. internal-domain user on a password login): the login page
+     * shows the error message and the SSO buttons, but NOT the 6-digit code input.
+     *
+     * @param	User		$user		User whose login is refused
+     * @param	string		$errorKey	Translation key of the error to show
+     * @param	array|null	$audit		Optional audit entry: event, method, username, detail
+     * @return	void
      */
-    private function rejectLogin($user, string $errorKey): void
+    private function rejectLogin($user, string $errorKey, ?array $audit = null): void
     {
-        $this->db->rollback();
-        session_reset();
+        $this->abortLoginTransaction();   // Before the audit entry: see refuseSecondFactor()
+        if ($audit !== null) {
+            StrongAuth_Audit::log($this->db, (int) $user->id, $audit['username'] ?? null,
+                $audit['event'], $audit['method'], $audit['detail'] ?? null);
+        }
+        $this->bounceToLogin($user, $errorKey);
+    }
+
+    /**
+     * End Dolibarr's login transaction. The request is being abandoned, so a
+     * transaction left open higher up the stack is closed too: bookkeeping
+     * written afterwards (failure counter, audit rows) must reach the database
+     * on its own, outside any transaction it would be rolled back with.
+     *
+     * @return	void
+     */
+    private function abortLoginTransaction(): void
+    {
+        $guard = 0;
+        while (!empty($this->db->transaction_opened) && $guard++ < 10) {
+            $this->db->rollback();
+        }
+    }
+
+    /**
+     * Discard the half-authenticated session — the stored state is reloaded, so
+     * the "dol_login" written earlier in this request is gone — and send the
+     * browser back to the login page.
+     *
+     * @param	User	$user		User whose login is being abandoned
+     * @param	string	$errorKey	Translation key of the error to show
+     * @param	boolean	$pending	True to keep the user in the 2FA-pending state
+     * @return	void
+     */
+    private function bounceToLogin($user, string $errorKey, bool $pending = false): void
+    {
+        $this->discardAuthenticatedSession();
         $entity = $this->rememberPendingEntity();
+        if ($pending) {
+            $_SESSION['strongauth_pending_2fa_userid'] = (int) $user->id;
+            $_SESSION['username']                      = self::requestString('username');
+        }
         $_SESSION['strongauth_2fa_error'] = $errorKey;
         header('Location: '.StrongAuth_Entity::url(DOL_URL_ROOT.'/index.php', $entity));
         exit;
     }
 
+    /**
+     * Discard the half-authenticated session of this request: the in-memory
+     * state is reloaded from storage, so the "dol_login" written earlier in it
+     * is gone (see afterLogin's docblock).
+     *
+     * The authenticated values are dropped by hand BEFORE the reload: PHP saves
+     * the session when the script ends, even on an uncaught error, so what is
+     * in memory must never be left saying "logged in" — not even if the reload
+     * itself fails.
+     *
+     * @return	void
+     */
+    private function discardAuthenticatedSession(): void
+    {
+        unset($_SESSION['dol_login'], $_SESSION['dol_authmode'], $_SESSION['dol_logindate']);
+        if (session_status() !== PHP_SESSION_ACTIVE) {
+            return;   // nothing of this request reaches the storage then
+        }
+        try {
+            session_reset();
+        } catch (Throwable $e) {
+            dol_syslog('strongauth: could not reload the session while refusing a login: '.$e->getMessage(), LOG_ERR);
+        }
+    }
+
+    /**
+     * Trimmed POST field as a plain string. Anything that is not a string (an
+     * array such as strongauth_totp[]=1) or that is absurdly long yields '', so
+     * it can never reach a typed "string" parameter and become a TypeError.
+     *
+     * @param	string	$key	POST field name
+     * @return	string
+     */
+    private static function postString(string $key): string
+    {
+        $value = $_POST[$key] ?? '';
+        if (!is_string($value) || strlen($value) > 65536) {
+            return '';
+        }
+        return trim($value);
+    }
+
+    /**
+     * Request field (GET or POST) as a plain string, for the login name.
+     * GETPOST() hands back the raw array when a parameter is sent as
+     * "username[]=x" (its sanitizers skip arrays), which must never reach the
+     * audit row, a typed string parameter or the session (the login page
+     * prints it back into the form).
+     *
+     * @param	string	$key	Parameter name
+     * @return	string
+     */
+    private static function requestString(string $key): string
+    {
+        $value = GETPOST($key, 'alphanohtml');
+        return is_string($value) ? $value : '';
+    }
+
     /** Abort the login and send the user to the enrollment wizard (pre-login page). */
     private function abortLoginToEnroll($user): void
     {
-        $this->db->rollback();
-        session_reset();
+        $this->abortLoginTransaction();
+        $this->discardAuthenticatedSession();
         $entity = $this->rememberPendingEntity();
         $_SESSION['strongauth_must_enroll_totp']   = (int) $user->id;
         $_SESSION['strongauth_pending_2fa_userid'] = (int) $user->id;
@@ -712,6 +877,9 @@ JS;
             return;
         }
         $token = StrongAuth_DeviceTrust::issue($userId);
+        if ($token === '') {
+            return;
+        }
         header(StrongAuth_DeviceTrust::cookieHeader($userId, $token), false);
     }
 }

@@ -32,8 +32,11 @@ if (!$res && file_exists(__DIR__.'/../../../../main.inc.php')) $res = @include(_
 if (!$res) die('Include of main fails');
 require_once __DIR__.'/../../lib/strongauth.lib.php';
 
+// GETPOST() returns the raw value, and its sanitizers skip arrays: a request
+// like "?provider[]=entra" would hand back an array to the typed string
+// parameter of the registry and raise a TypeError on an anonymous page.
 $providerId = GETPOST('provider', 'alphanohtml');
-if ($providerId === '') {
+if (!is_string($providerId) || $providerId === '') {
     http_response_code(400);
     exit('Missing provider parameter');
 }
@@ -60,12 +63,17 @@ if ($provider === null) {
 
 // Optional login_hint (e.g. the email the user typed on the login page).
 $loginHint = GETPOST('login_hint', 'email');
+if (!is_string($loginHint)) {
+    $loginHint = '';
+}
 
 try {
     $url = $provider->beginAuthorization(null, array(
         'login_hint'    => $loginHint,
         'redirect_after'=> DOL_URL_ROOT.'/',
     ));
+    // The callback accepts this state from THIS browser only (login CSRF).
+    StrongAuth_BrowserBinding::remember($provider->lastState());
     header('Location: '.$url);
     exit;
 } catch (Throwable $e) {

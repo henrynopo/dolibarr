@@ -109,6 +109,10 @@ StrongAuthSsoFailedBody            =The identity provider did not return a valid
 StrongAuthSsoErrorCompany          =Company: %s (entity %s)
 StrongAuthSsoErrorClientId         =Application (client) ID: %s
 StrongAuthBackToLogin              =← Back to sign-in
+StrongAuthSsoStateInvalid          =This sign-in request is invalid or expired. Please return to the sign-in page and try again.
+StrongAuthSsoStateReplayed         =This sign-in request was already used (browser refresh or back button). Please return to the sign-in page and start again.
+StrongAuthSsoStateExpired          =This sign-in request has expired (10-minute limit). Please return to the sign-in page and try again.
+StrongAuthSsoStateNotBound         =This sign-in was not started by this browser, or cookies are blocked. Please return to the sign-in page and start again.
 
 # Admin setup — labels and help
 StrongAuthIssuerNameHelp           =Issuer label embedded in TOTP QR codes (default: Dolibarr)
@@ -151,9 +155,10 @@ StrongAuthCodeRev                  =Code revision
 StrongAuthViewAudit                =View audit log
 StrongAuthRotateKey                =Rotate AES-256-GCM master key
 StrongAuthRotateKeyButton          =Generate new key + re-encrypt all secrets
-StrongAuthRotateKeyConfirm         =This will re-encrypt all TOTP secrets and backup-code hashes with a new key. Continue?
-StrongAuthKeyRotated               =Key rotated. New key id: %s, rows re-encrypted: %d
-StrongAuthKeyRotateFailed          =Key rotation failed
+StrongAuthRotateKeyConfirm         =This generates a new master key and re-encrypts every TOTP secret and SSO provider secret (all companies). Secrets that cannot be decrypted must be re-enrolled / re-entered afterwards. Continue?
+StrongAuthKeyRotated               =Key rotated. New master key (shown once only — back it up offline now): %s — TOTP secrets re-encrypted: %d, SSO provider secrets re-encrypted: %d
+StrongAuthKeyRotatedSkipped        =%d encrypted secret(s) could not be decrypted with any known previous key and were left unchanged. The affected users / providers must re-enrol or re-enter their secret.
+StrongAuthKeyRotateFailed          =Key rotation failed — nothing was changed:
 
 # Factor labels
 StrongAuthFactorTOTP             =One-time code (Authenticator app)
@@ -202,12 +207,19 @@ StrongAuthEnrollBackupCodesWarning =Each code can be used once if you lose your 
 StrongAuthEnrollAckSave             =I have saved my backup codes
 StrongAuthEnrollFinish             =Finish
 StrongAuthEnrollDone               =Two-factor setup complete.
+StrongAuthEnrollSaveFailed          =The change could not be saved and nothing was replaced. Please try again, and contact an administrator if it keeps failing.
+StrongAuthWarnEntityCheckFailed     =StrongAuth could not read which companies have the module enabled (database error). The multicompany coverage check was skipped.
+StrongAuthIdpSaveFailed=The provider configuration was not saved (database or master key error). Check the Dolibarr log, then try again.
+StrongAuthIdpIssuerNotHttps=The issuer URL must be an https address: the module refuses plain http for a sign-in provider.
+StrongAuthSetupSaveFailed=Some settings were not saved (database error): %s
 
 # Login page (2FA prompt)
 StrongAuth6DigitPlaceholder        =6-digit code or backup code
 StrongAuthUsePasskeyToContinue     =Use the Passkey button below to continue.
 StrongAuth2FAFailed                =Invalid code. Please try again.
+StrongAuthCodeAlreadyUsed         =This code was already used a moment ago. Wait for the authenticator to show a new code, then try again.
 StrongAuth2FALocked                =Too many failed attempts. Your account is temporarily locked. Please try again later or contact an administrator.
+StrongAuth2FAUnavailable           =The second-factor check could not be completed, so the sign-in was refused. Please try again or contact an administrator.
 StrongAuthBackupCodeLabel          =Backup code
 StrongAuthTOTPLabel                =Authenticator code
 StrongAuthChooseMethod             =Choose a second-factor method

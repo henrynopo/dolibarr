@@ -6,8 +6,9 @@
  * Validates the standard Dolibarr password against llx_user.pass_crypted.
  *
  * Special cases:
- *   - "Disabled" accounts: pass_crypted starts with 'disabled-' → reject by policy.
- *     We use this to mark accounts that MUST log in via SSO and have no local password.
+ *   - Accounts this module provisions from an SSO sign-in carry a placeholder
+ *     instead of a password hash (pass_crypted starts with 'disabled-', see
+ *     Provider_OIDCBase): a local password can never be accepted for them.
  *   - Forced password change: respect Dolibarr's force_pass_change flag.
  *   - Lockout: delegated to StrongAuth_Lockout (separate concern).
  */
@@ -44,39 +45,22 @@ class Provider_LocalPassword implements ProviderInterface
             return false;
         }
 
-        // Internal SSO-only accounts: pass_crypted is set to a non-password placeholder
-        // (e.g. 'disabled-entra-only-XXXXXXX') so that any "local password" attempt
-        // collides with this marker and is rejected.
-        if (is_string($user->pass_crypted) && str_starts_with($user->pass_crypted, 'disabled-')) {
+        // An account provisioned from an SSO sign-in has a placeholder where the
+        // password hash would be (Provider_OIDCBase): no local password for it.
+        if (str_starts_with((string) ($user->pass_indatabase_crypted ?? ''), 'disabled-')) {
             return false;
         }
 
-        if (empty($user->pass_crypted)) {
+        // User::fetch() exposes the stored hash as pass_indatabase_crypted.
+        $storedHash = (string) ($user->pass_indatabase_crypted ?? '');
+        if ($storedHash === '') {
             return false;
         }
 
-        // Dolibarr supports two password storage modes:
-        //   1. Modern: password_hash() output (phpass / bcrypt / argon2)
-        //   2. Legacy: md5 (deprecated since 12.0 but still possible on very old installs)
-        $verified = false;
-        if (password_verify($submittedPassword, $user->pass_crypted)) {
-            $verified = true;
-        } elseif (strlen($user->pass_crypted) === 32 && ctype_xdigit($user->pass_crypted)) {
-            // Legacy md5 path — kept only as a safety net for unconverted installs.
-            $verified = hash_equals($user->pass_crypted, md5($submittedPassword));
-        }
-
-        if (!$verified) {
-            return false;
-        }
-
-        // Force rehash on next opportunity so bcrypt/argon2 cost grows over time.
-        if (password_needs_rehash($user->pass_crypted, PASSWORD_DEFAULT)) {
-            // Best-effort: update the row with a stronger hash. If this fails we don't block login.
-            $this->rehashQuietly($user, $submittedPassword);
-        }
-
-        return true;
+        // The check of the Dolibarr login itself (check_user_password_dolibarr):
+        // it accepts every format the core may have stored — bcrypt, legacy
+        // md5 / sha1md5, with or without MAIN_SECURITY_SALT.
+        return function_exists('dol_verifyHash') && dol_verifyHash($submittedPassword, $storedHash, '0');
     }
 
     /** Local passwords have no IdP round-trip. */
@@ -89,21 +73,5 @@ class Provider_LocalPassword implements ProviderInterface
     public function handleCallback(array $params): array
     {
         throw new RuntimeException('local provider does not support SSO callbacks');
-    }
-
-    /**
-     * Quietly upgrade the user's password hash to the current default algorithm.
-     * Failure here is non-fatal — the user has authenticated, do not block them.
-     */
-    private function rehashQuietly(User $user, string $plaintext): void
-    {
-        try {
-            global $db;
-            $new = password_hash($plaintext, PASSWORD_DEFAULT);
-            $db->query("UPDATE ".MAIN_DB_PREFIX."user SET pass_crypted = '".$db->escape($new)."'"
-                     . " WHERE rowid = ".(int) $user->id);
-        } catch (Throwable $e) {
-            dol_syslog('Provider_LocalPassword::rehashQuietly failed: '.$e->getMessage(), LOG_WARNING);
-        }
     }
 }

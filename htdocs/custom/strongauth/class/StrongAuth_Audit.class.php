@@ -43,7 +43,7 @@ class StrongAuth_Audit
             $sql = "INSERT INTO ".MAIN_DB_PREFIX."strongauth_audit ("
                  . "event_time, fk_user, username_try, event_type, method, ip_address, user_agent, detail, entity"
                  . ") VALUES ("
-                 . "'".$db->idate(gmdate('Y-m-d H:i:s'))."', "
+                 . "'".StrongAuth_Time::sqlNow()."', "
                  .($fkUser !== null ? (int) $fkUser : 'NULL').", "
                  ."'".$db->escape($usernameTry ?? '')."', "
                  ."'".$db->escape($eventType)."', "

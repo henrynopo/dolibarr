@@ -30,8 +30,8 @@ class modStrongauth extends DolibarrModules
         $this->description  = 'StrongAuthDescription';
         $this->editor_name  = 'HaoSG Group';
         $this->editor_url   = 'https://haosg.com';
-        $this->version      = '1.0.4';
-        $this->long_version = '1.0.4 [ Dolibarr 22.0.x - 24.0.x ]';
+        $this->version      = '1.0.6';
+        $this->long_version = '1.0.6 [ Dolibarr 22.0.x - 24.0.x ]';
 
         $this->const_name   = 'MAIN_MODULE_'.strtoupper($this->name);
         $this->special      = 0;
@@ -143,24 +143,27 @@ class modStrongauth extends DolibarrModules
         // DolibarrModules has no $this->entity — the current entity is in $conf.
         $entity = (int) $conf->entity;
 
-        // ---- 3. Generate AES-256 key if absent ----
+        // ---- 3. Master key: generated once, never replaced ----
         // The master key MUST live at entity=0 so that every entity that enables
         // StrongAuth decrypts TOTP secrets with the same key. multicompany
         // shares `llx_user` rows across entities — without a shared key a TOTP
         // row written from one entity would be unreadable from another.
-        $keyExists = $this->db->query("SELECT value FROM ".MAIN_DB_PREFIX."const"
-            . " WHERE name = 'STRONGAUTH_TOTP_ENC_KEY' AND entity IN (0, ".$entity.")"
-            . " ORDER BY entity ASC LIMIT 1");
-        if ($keyExists && $this->db->num_rows($keyExists) == 0) {
+        // A second key would leave every stored TOTP secret and SSO provider
+        // secret undecryptable, so a key row in ANY entity counts as present
+        // (re-enabling the module from another company must not fork the key).
+        // Names are compared through $db->encrypt() like the core const
+        // helpers: the column is ciphered on sites with database encryption
+        // enabled, where a plain comparison never matches.
+        if (empty($conf->global->STRONGAUTH_TOTP_ENC_KEY) && !$this->saConstExists('STRONGAUTH_TOTP_ENC_KEY')) {
             $key = base64_encode(random_bytes(32));
             dol_include_once('/core/lib/admin.lib.php');
-            dolibarr_set_const($this->db, 'STRONGAUTH_TOTP_ENC_KEY', $key, '', 0, '', 0);
+            if (dolibarr_set_const($this->db, 'STRONGAUTH_TOTP_ENC_KEY', $key, '', 0, '', 0) != 1) {
+                dol_syslog('modStrongauth::init: cannot write the master key STRONGAUTH_TOTP_ENC_KEY', LOG_ERR);
+            }
         }
 
         // ---- 4. Default issuer name from company info (entity-scoped is fine) ----
-        $issuerExists = $this->db->query("SELECT value FROM ".MAIN_DB_PREFIX."const"
-            . " WHERE name = 'STRONGAUTH_ISSUER_NAME' AND entity = ".$entity);
-        if ($issuerExists && $this->db->num_rows($issuerExists) == 0) {
+        if (!$this->saConstExists('STRONGAUTH_ISSUER_NAME', array(0, $entity))) {
             $defaultIssuer = !empty($conf->global->MAIN_INFO_SOCIETE_NOM)
                 ? $conf->global->MAIN_INFO_SOCIETE_NOM
                 : 'Dolibarr';
@@ -169,6 +172,30 @@ class modStrongauth extends DolibarrModules
         }
 
         return $this->_init($sql, $options);
+    }
+
+    /**
+     * Whether llx_const holds a row with this name.
+     *
+     * @param	string	$name		Constant name
+     * @param	int[]	$entities	Restrict to these entities (empty = any entity)
+     * @return	bool				True when a row exists — or when the lookup failed:
+     * 							"cannot tell" must never be read as "absent"
+     */
+    private function saConstExists(string $name, array $entities = array()): bool
+    {
+        // The value returned by encrypt() IS the SQL operand for the column: a
+        // quoted literal on a plain site, AES_ENCRYPT('name','key') on a site
+        // with database encryption enabled. Never wrap it in escape() + quotes
+        // again — the expression would become a string literal, the comparison
+        // could never match and init() would overwrite the master key.
+        $sql = "SELECT 1 FROM ".MAIN_DB_PREFIX."const"
+            . " WHERE name = ".$this->db->encrypt($name);
+        if (!empty($entities)) {
+            $sql .= " AND entity IN (".implode(', ', array_map('intval', $entities)).")";
+        }
+        $res = $this->db->query($sql);
+        return !$res || $this->db->num_rows($res) > 0;
     }
 
     /** @var string[] Tables the module owns — used by the schema self-check. */

@@ -43,8 +43,13 @@ require_once __DIR__.'/../lib/strongauth.lib.php';
 $actor = null;
 if (!empty($_SESSION['dol_login'])) {
     $actor = new User($db);
-    if ($actor->fetch(0, $_SESSION['dol_login'], '', 1, -1) <= 0) {
+    if ($actor->fetch(0, $_SESSION['dol_login'], '', 1, -1) <= 0
+        || $actor->status != $actor::STATUS_ENABLED) {
         $actor = null;
+    } else {
+        // User::fetch() does not load permissions, and main.inc.php skips them
+        // on a NOLOGIN page as well: the reset right is needed below.
+        $actor->loadRights();
     }
 }
 
@@ -59,8 +64,11 @@ if ($mustEnrollId > 0
     $targetId   = $mustEnrollId;
     $forcedMode = true;
 } elseif ($forUserId > 0) {
-    // Admin re-enrollment on behalf of another user.
-    if ($actor === null || empty($actor->rights->strongauth->reset)) {
+    // Named re-enrollment: the user themself (the "Re-enroll" button of
+    // factor_manage.php sends for_user = own id) or an administrator holding
+    // the reset right.
+    if ($actor === null
+        || ((int) $actor->id !== $forUserId && empty($actor->rights->strongauth->reset ?? false))) {
         accessforbidden('Admin only');
     }
     $targetId = $forUserId;
@@ -73,10 +81,16 @@ if ($mustEnrollId > 0
 }
 
 // Entity the wizard runs in. Forced (pre-login) mode follows the entity of the
-// login in progress — the hook carries it in the URL and in the session —
-// because $conf->entity is the default entity on an anonymous request.
-$enrollEntity = $forcedMode ? StrongAuth_Entity::loginPageEntity() : (int) $conf->entity;
+// login in progress — the hook stored it in the session when it aborted the
+// login — because $conf->entity is the default entity on an anonymous request.
+// The stored value comes first: the one in the URL is only a copy of it, and
+// on its own it would let the wizard run on another company's constants.
+$enrollEntity = (int) $conf->entity;
 if ($forcedMode) {
+    $pendingEntity = (int) ($_SESSION[StrongAuth_Entity::SESSION_KEY] ?? 0);
+    $enrollEntity = StrongAuth_Entity::isActiveEntity($pendingEntity)
+        ? $pendingEntity
+        : StrongAuth_Entity::loginPageEntity();
     StrongAuth_Entity::adoptConsts($enrollEntity);
 }
 
@@ -92,6 +106,15 @@ if ($targetUser->fetch($targetId) <= 0
 $langs->load('strongauth@strongauth');
 $langs->load('errors');
 
+// main.inc.php skips its token check here (NOCSRFCHECK: the forced path runs
+// before Dolibarr considers the session logged in), so the wizard checks it
+// itself. Every POST — the code confirmation that saves the secret, and the
+// final acknowledgement — must carry the session token.
+if ($_SERVER['REQUEST_METHOD'] === 'POST'
+    && (!isset($_SESSION['token']) || GETPOST('token', 'alpha') !== $_SESSION['token'])) {
+    accessforbidden('CSRF check failed');
+}
+
 // Must not be an internal SSO-only user (those use Entra ID, not TOTP).
 $orchestrator = new StrongAuth_Orchestrator($db);
 if ($orchestrator->isInternalDomain($targetUser->email ?? '')) {
@@ -103,6 +126,9 @@ if ($orchestrator->isInternalDomain($targetUser->email ?? '')) {
 // Cast explicitly: the routing below uses === comparisons against ints.
 $step         = (int) GETPOST('step', 'int');
 $confirmCode   = GETPOST('confirm_code', 'alphanohtml');
+if (!is_string($confirmCode)) {   // confirm_code[]=1: an array is no code
+    $confirmCode = '';
+}
 $ackSaved      = (int) GETPOST('ack_saved', 'int');
 $sessionSecret = $_SESSION['strongauth_enroll_secret'] ?? null;
 $sessionBackup = $_SESSION['strongauth_enroll_backupcodes'] ?? null;
@@ -119,6 +145,14 @@ if ($step === 2 || $step === 3) {
 }
 
 // ---- Pre-render routing: ALL redirects happen before any output ----
+
+// URL that restarts the wizard for the same target. The admin path needs
+// for_user: without it the wizard would silently switch to the
+// administrator's OWN enrollment.
+$restartUrl = '?step=1'.(($forcedMode || $forUserId <= 0) ? '' : '&for_user='.$forUserId);
+if ($forcedMode) {
+    $restartUrl = StrongAuth_Entity::url($restartUrl, $enrollEntity);
+}
 
 // STEP 3 finalize: acknowledge + finish → redirect (must precede llxHeader).
 if ($step === 3 && $ackSaved && !empty($sessionBackup)) {
@@ -146,10 +180,6 @@ if ($step === 3 && $ackSaved && !empty($sessionBackup)) {
 
 // Anything that is not a renderable step → restart the wizard.
 if ($step !== 1 && $step !== 2) {
-    $restartUrl = '?step=1'.($forcedMode || $forUserId <= 0 ? '' : '&for_user='.$forUserId);
-    if ($forcedMode) {
-        $restartUrl = StrongAuth_Entity::url($restartUrl, $enrollEntity);
-    }
     header('Location: '.$restartUrl);
     exit;
 }
@@ -190,15 +220,25 @@ if ($step === 1 || ($step === 2 && empty($sessionSecret))) {
     $_SESSION['strongauth_enroll_for']    = (int) $targetUser->id;
 
     $provisioningUri = $factor->getProvisioningUri($secret, $targetUser->email ?: $targetUser->login);
-    $qrDataUri       = $factor->getQrCodeDataUri($provisioningUri);
+
+    // The QR code is a convenience: without the barcode or the GD extension the
+    // secret below it is enough to enroll, so a failure here is not fatal.
+    $qrDataUri = '';
+    try {
+        $qrDataUri = $factor->getQrCodeDataUri($provisioningUri);
+    } catch (Throwable $e) {
+        dol_syslog('factor_enroll: QR code not rendered for user '.$targetUser->id.': '.$e->getMessage(), LOG_WARNING);
+    }
 
     print '<div class="loginpage-body">';
     print '<table class="centpercent"><tr><td>';
     print '<p>'.$langs->trans('StrongAuthEnrollStep1Intro').'</p>';
 
-    print '<div style="text-align:center;margin:1em 0;">';
-    print '<img src="'.$qrDataUri.'" alt="TOTP QR code" style="max-width:240px;border:1px solid #ccc;padding:8px;background:#fff;">';
-    print '</div>';
+    if ($qrDataUri !== '') {
+        print '<div style="text-align:center;margin:1em 0;">';
+        print '<img src="'.$qrDataUri.'" alt="TOTP QR code" style="max-width:240px;border:1px solid #ccc;padding:8px;background:#fff;">';
+        print '</div>';
+    }
 
     print '<p><label>'.$langs->trans('StrongAuthEnrollSecretManual').'</label></p>';
     print '<p><code style="font-family:monospace;font-size:1.2em;background:#f5f5f5;padding:6px 12px;border-radius:4px;">'
@@ -227,16 +267,30 @@ elseif ($step === 2 && !empty($sessionSecret)) {
     // return false because no DB row exists. Verify the in-session secret directly.
     $code = preg_replace('/\s+/', '', (string) $confirmCode);
     if (strlen($code) !== 6 || !ctype_digit($code) || !$factor->verifyEnrollmentCode($sessionSecret, $code)) {
-        renderEnrollInvalidCode($forcedMode ? StrongAuth_Entity::url('?step=1', $enrollEntity) : '?step=1');
+        renderEnrollInvalidCode($restartUrl);
         if ($forcedMode) { print '</body></html>'; } else { llxFooter(); }
         $db->close(); exit;
     }
 
-    // Save TOTP secret encrypted in DB.
-    $factor->enroll((int) $targetUser->id, $sessionSecret);
+    // Save TOTP secret encrypted in DB, then the backup codes. Both writers
+    // throw when the database or the master key is unavailable: never go on as
+    // if they had succeeded (the user would keep codes that were never stored).
+    try {
+        $factor->enroll((int) $targetUser->id, $sessionSecret);
+        $codes = (new Factor_BackupCode())->generate((int) $targetUser->id);
+    } catch (Throwable $e) {
+        dol_syslog('factor_enroll: enrollment of user '.$targetUser->id.' was not saved: '.$e->getMessage(), LOG_ERR);
+        renderEnrollSaveFailed($restartUrl);
+        if ($forcedMode) { print '</body></html>'; } else { llxFooter(); }
+        $db->close(); exit;
+    }
 
-    // Generate backup codes (one-time display).
-    $codes = (new Factor_BackupCode())->generate((int) $targetUser->id);
+    // The factor was just replaced (or created): the devices trusted for the
+    // previous one are not trusted any more, and a lockout that was being
+    // served no longer applies to the credential that was just verified.
+    StrongAuth_DeviceTrust::revokeAllForUser((int) $targetUser->id);
+    StrongAuth_Lockout::clear($db, (int) $targetUser->id);
+
     $_SESSION['strongauth_enroll_backupcodes'] = $codes;
 
     print '<div class="loginpage-body">';
@@ -282,4 +336,20 @@ function renderEnrollInvalidCode(string $backUrl = '?step=1'): void
     global $langs;
     print '<div class="error">'.$langs->trans('StrongAuthEnrollInvalidCode').'</div>';
     print '<p><a href="'.dol_escape_htmltag($backUrl).'">'.$langs->trans('StrongAuthEnrollBack').'</a></p>';
+}
+
+/**
+ * Shown when the database (or the master key) refused to store the enrollment.
+ * The reason is in the syslog; the page only says that nothing was saved.
+ *
+ * @param  string $retryUrl  URL that restarts the wizard for the same target
+ * @return void
+ */
+function renderEnrollSaveFailed(string $retryUrl = '?step=1'): void
+{
+    global $langs;
+    print '<div class="loginpage-body">';
+    print '<div class="error">'.$langs->trans('StrongAuthEnrollSaveFailed').'</div>';
+    print '<p><a href="'.dol_escape_htmltag($retryUrl).'">'.$langs->trans('StrongAuthEnrollBack').'</a></p>';
+    print '</div>';
 }

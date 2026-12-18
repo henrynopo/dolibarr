@@ -125,6 +125,7 @@ class StrongAuth_ProviderRegistry
             return null;
         }
         $row = $db->fetch_array($res);
+        $db->free($res);
         return array(
             'rowid'       => (int) $row['rowid'],
             'provider'    => (string) $row['provider'],
@@ -165,6 +166,7 @@ class StrongAuth_ProviderRegistry
         while ($obj = $db->fetch_object($res)) {
             $rows[] = (array) $obj;
         }
+        $db->free($res);
         return $rows;
     }
 
@@ -173,10 +175,20 @@ class StrongAuth_ProviderRegistry
      */
     private static function buildFromConfig(array $cfg): ?ProviderInterface
     {
-        $providerId = $cfg['provider'];
-        $secret = !empty($cfg['client_secret_enc'])
-            ? StrongAuth_Crypto::decrypt($cfg['client_secret_enc'])
-            : null;
+        $providerId = (string) $cfg['provider'];
+        $secret = null;
+        if (!empty($cfg['client_secret_enc'])) {
+            try {
+                $secret = StrongAuth_Crypto::decrypt($cfg['client_secret_enc']);
+            } catch (Throwable $e) {
+                // A secret that cannot be decrypted (master key lost or rotated
+                // away) must not take the whole login page down with an uncaught
+                // exception: the provider is left out, the other sign-in ways
+                // keep working.
+                dol_syslog('StrongAuth_ProviderRegistry::buildFromConfig: cannot decrypt the client secret of provider "'.$providerId.'" (row '.(int) $cfg['rowid'].'): '.$e->getMessage(), LOG_ERR);
+                return null;
+            }
+        }
 
         switch ($providerId) {
             case 'entra':

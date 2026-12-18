@@ -25,17 +25,28 @@ if (!$res) die('Include of main fails');
 
 require_once __DIR__.'/../lib/strongauth.lib.php';
 
-if (!defined('NOTOKENRENEWAL')) {
-    // fine
-}
-
 $langs->load('strongauth@strongauth');
 $langs->load('errors');
 
-$id     = (int) GETPOST('id', 'int');
-$op     = GETPOST('op', 'aZ09');
-$pw     = GETPOST('confirm_password', 'alphanohtml');
-$token  = GETPOST('token', 'alphanohtml');
+$id = (int) GETPOST('id', 'int');
+
+// Operations change the authentication settings of a user, so they are POST only
+// and must carry the session token. The frame-level check is not enough here:
+// it never looks at GET requests carrying our "op" parameter (a GET link must not
+// be able to delete a passkey), and on a bad token it only empties $_POST.
+// Password is read with the same unfiltered check the Dolibarr login uses.
+$op = ($_SERVER['REQUEST_METHOD'] === 'POST') ? GETPOST('op', 'aZ09', 2) : '';
+if (!is_string($op)) {
+    // "op[]=x": GETPOST() returns the raw array (its sanitizers skip arrays).
+    $op = '';
+}
+$pw = GETPOST('confirm_password', 'password', 2);
+if (!is_string($pw)) {
+    $pw = '';
+}
+if ($op !== '' && (!isset($_SESSION['token']) || GETPOST('token', 'alpha') !== $_SESSION['token'])) {
+    accessforbidden('CSRF check failed');
+}
 
 if (empty($user->id)) {
     header('Location: '.DOL_URL_ROOT.'/index.php');
@@ -83,41 +94,61 @@ $unused     = (new Factor_BackupCode())->countUnused($targetId);
 
 // ============== Operations ==============
 if ($op) {
-    // CSRF: main.inc.php already validates the request-level token against
-    // $_SESSION['token'] for POST requests (when MAIN_SECURITY_CSRF_WITH_TOKEN is on).
-    // We don't reimplement it here.
-
     // Sensitive ops require the actor's password (defense-in-depth: prevents
     // CSRF-driven disable/regenerate even if the session is hijacked).
     $needsPassword = in_array($op, array('disable_totp', 're_enroll_totp', 'regen_backup'), true)
                      && ($requireAdminPassword || $targetId === (int) $user->id);
     if ($needsPassword) {
-        if (empty($pw) || !password_verify($pw, $user->pass_crypted)) {
+        // Same check as the Dolibarr login itself (check_user_password_dolibarr):
+        // the stored hash may be bcrypt or a legacy md5 / sha1md5, and
+        // User::fetch() exposes it as pass_indatabase_crypted — the property
+        // pass_crypted stays empty for a user loaded from the database.
+        // An account without a local password hash (SSO-only) can never match.
+        $actorHash = (string) ($user->pass_indatabase_crypted ?? '');
+        if ($pw === '' || $actorHash === '' || !function_exists('dol_verifyHash') || !dol_verifyHash($pw, $actorHash, '0')) {
+            // Every wrong confirmation of the same session waits longer: a
+            // hijacked session must not turn this form into a password oracle.
+            $misses = min(6, (int) ($_SESSION['strongauth_confirm_misses'] ?? 0) + 1);
+            $_SESSION['strongauth_confirm_misses'] = $misses;
+            sleep(min(5, $misses));
+            dol_syslog('factor_manage: wrong password confirmation by user '.$user->id.' for op '.$op.' on user '.$targetId, LOG_NOTICE);
             setEventMessage($langs->trans('StrongAuthPasswordRequired'), 'errors');
             header('Location: ?id='.$targetId);
             exit;
         }
+        unset($_SESSION['strongauth_confirm_misses']);
     }
 
     if ($op === 'disable_totp') {
-        (new Factor_TOTP())->disable($targetId, (int) $user->id);
-        setEventMessage($langs->trans('StrongAuthTotpDisabled'));
+        if (!(new Factor_TOTP())->disable($targetId, (int) $user->id)) {
+            dol_syslog('factor_manage: TOTP of user '.$targetId.' was not disabled', LOG_ERR);
+            setEventMessage($langs->trans('StrongAuthEnrollSaveFailed'), 'errors');
+        } else {
+            // The factor that trusted devices were trusted with is gone: the
+            // next sign-in from such a device must not skip the enrollment.
+            StrongAuth_DeviceTrust::revokeAllForUser((int) $targetId);
+            setEventMessage($langs->trans('StrongAuthTotpDisabled'));
+        }
         header('Location: ?id='.$targetId);
         exit;
     }
 
     if ($op === 're_enroll_totp') {
-        (new Factor_TOTP())->disable($targetId, (int) $user->id);
-        $_SESSION['strongauth_enroll_secret'] = null;
+        // The current factor stays in place until the wizard has saved the new
+        // one (Factor_TOTP::enroll() replaces it): a wizard abandoned half-way
+        // must not leave the account without a second factor.
+        unset($_SESSION['strongauth_enroll_secret'], $_SESSION['strongauth_enroll_backupcodes']);
         header('Location: '.STRONGAUTH_MODULE_URL_ROOT.'/views/factor_enroll.php?step=1'
              .'&for_user='.$targetId);
         exit;
     }
 
     if ($op === 'del_passkey') {
-        $rowid = (int) GETPOST('rowid', 'int');
-        if ($rowid > 0) {
-            (new StrongAuth_WebauthnRepo())->deleteCredential((int) $targetId, $rowid);
+        $rowid = (int) GETPOST('rowid', 'int', 2);
+        if ($rowid <= 0 || !(new StrongAuth_WebauthnRepo())->deleteCredential((int) $targetId, $rowid)) {
+            dol_syslog('factor_manage: passkey '.$rowid.' of user '.$targetId.' was not deleted', LOG_ERR);
+            setEventMessage($langs->trans('StrongAuthEnrollSaveFailed'), 'errors');
+        } else {
             setEventMessage($langs->trans('StrongAuthPasskeyDeleted'));
         }
         header('Location: ?id='.$targetId);
@@ -125,7 +156,17 @@ if ($op) {
     }
 
     if ($op === 'regen_backup') {
-        $codes = (new Factor_BackupCode())->generate($targetId);
+        // generate() throws when the new set was not written completely. The
+        // previous codes are then still the valid ones and must not be replaced
+        // on screen by codes that were never stored.
+        try {
+            $codes = (new Factor_BackupCode())->generate($targetId);
+        } catch (Throwable $e) {
+            dol_syslog('factor_manage: backup codes of user '.$targetId.' were not regenerated: '.$e->getMessage(), LOG_ERR);
+            setEventMessage($langs->trans('StrongAuthEnrollSaveFailed'), 'errors');
+            header('Location: ?id='.$targetId);
+            exit;
+        }
         $_SESSION['strongauth_regen_backupcodes'] = $codes;
         $_SESSION['strongauth_regen_backupcodes_for'] = $targetId;
         header('Location: ?id='.$targetId.'&showregen=1');
@@ -133,7 +174,7 @@ if ($op) {
     }
 }
 
-$title = $langs->trans('StrongAuthManageTitle', $target->getFullName($langs));
+$title = $langs->trans('StrongAuthManageTitle', dol_escape_htmltag($target->getFullName($langs)));
 llxHeader('', $title, '', '', 0, 0, '', '', '', 'mod-user page-strongauth');
 
 $linkback = '<a href="'.DOL_URL_ROOT.'/user/card.php?id='.(int) $targetId.'">'.$langs->trans("StrongAuthBackToUserCard").'</a>';
@@ -148,7 +189,7 @@ if (!empty($_SESSION['strongauth_regen_backupcodes'])
     print '<div style="display:grid;grid-template-columns:repeat(2,1fr);gap:8px;'
         .'padding:12px;background:#f8f8f8;border:1px dashed #999;font-family:monospace;">';
     foreach ($_SESSION['strongauth_regen_backupcodes'] as $c) {
-        print '<div>'.$c.'</div>';
+        print '<div>'.dol_escape_htmltag((string) $c).'</div>';
     }
     print '</div></div>';
     unset($_SESSION['strongauth_regen_backupcodes']);
@@ -183,8 +224,10 @@ if ($hasTotp) {
         .' <input type="submit" class="button" value="'.$langs->trans('StrongAuthDisable').'"></form>';
 } else {
     // External user: force enroll. Internal user: not applicable.
+    // for_user keeps the wizard on the page's user when an administrator
+    // opened it: without it the wizard would enroll the administrator.
     if (!$isInternal) {
-        print '<a class="button" href="'.STRONGAUTH_MODULE_URL_ROOT.'/views/factor_enroll.php?step=1">'
+        print '<a class="button" href="'.STRONGAUTH_MODULE_URL_ROOT.'/views/factor_enroll.php?step=1&for_user='.(int) $targetId.'">'
             .$langs->trans('StrongAuthEnroll').'</a>';
     } else {
         print '<span class="opacitymedium">'
@@ -219,8 +262,10 @@ if (!$allowPass) {
     print '<span class="opacitymedium">'.$langs->trans('StrongAuthNotEnrolled').'</span>';
 }
 print '</td></tr>';
-if ($allowPass) {
-    $passkeyUrl = STRONGAUTH_MODULE_URL_ROOT.'/views/webauthn_enroll.php?id='.(int) $targetId;
+// webauthn_enroll.php registers a passkey for the SESSION user (the browser
+// holding it must be theirs), so the button is only offered on one's own page.
+if ($allowPass && $targetId === (int) $user->id) {
+    $passkeyUrl = STRONGAUTH_MODULE_URL_ROOT.'/views/webauthn_enroll.php';
     print '<tr><td>'.$langs->trans('StrongAuthActions').'</td><td>'
         .'<a class="button" href="'.dol_escape_htmltag($passkeyUrl).'">'
         .$langs->trans('StrongAuthEnrollPasskeyButton').'</a></td></tr>';
@@ -236,11 +281,17 @@ if (!empty($creds)) {
     print '<tr><td>'.$langs->trans('StrongAuthPasskeyDevices').'</td><td>';
     print '<table class="noborder">';
     print '<tr class="liste_titre"><td>'.$langs->trans('Name').'</td><td>'.$langs->trans('DateCreation').'</td><td>'.$langs->trans('StrongAuthLastUsed').'</td><td></td></tr>';
+    // The columns are stored in UTC: show them in the user's timezone.
+    $formatDate = static function ($value): string {
+        $text = ($value === null || $value === '') ? '' : trim((string) $value);
+        $ts = ($text === '') ? false : StrongAuth_Time::eventTs($text);
+        return $ts === false ? '&mdash;' : dol_escape_htmltag(dol_print_date($ts, 'dayhour', 'tzuser'));
+    };
     foreach ($creds as $c) {
         print '<tr class="oddeven">';
         print '<td>'.dol_escape_htmltag($c->name ?: substr($c->credential_id, 0, 12).'…').'</td>';
-        print '<td>'.dol_escape_htmltag($c->created_at).'</td>';
-        print '<td>'.dol_escape_htmltag($c->last_used_at ?: '—').'</td>';
+        print '<td>'.$formatDate($c->created_at).'</td>';
+        print '<td>'.$formatDate($c->last_used_at).'</td>';
         print '<td><form method="POST" action="?id='.(int) $targetId.'" style="display:inline">'
             .'<input type="hidden" name="token" value="'.newToken().'">'
             .'<input type="hidden" name="op" value="del_passkey">'

@@ -29,7 +29,9 @@ dol_include_once('/core/lib/admin.lib.php');
 $langs->load('strongauth@strongauth');
 $langs->load('admin');
 
-$action = GETPOST('action', 'aZ09');
+// Every action changes configuration: accept it from a POST only, so that a
+// plain link (or a prefetched / crawled URL) can never trigger one.
+$action = ($_SERVER['REQUEST_METHOD'] === 'POST') ? GETPOST('action', 'aZ09') : '';
 
 // ============== Save form ==============
 if ($action === 'update') {
@@ -53,24 +55,55 @@ if ($action === 'update') {
         'STRONGAUTH_ALLOW_WEBAUTHN',
         'STRONGAUTH_WEBAUTHN_RPID',
     );
+    // The switches of the form have exactly the values 0 / 1: anything else is
+    // not a form submission and leaves the setting untouched.
+    $switchFields = array(
+        'STRONGAUTH_REQUIRE_2FA_LOCAL', 'STRONGAUTH_REQUIRE_2FA_IDP', 'STRONGAUTH_DEVICE_TRUST_LOCAL',
+        'STRONGAUTH_ADMIN_BREAKGLASS', 'STRONGAUTH_ALLOW_WEBAUTHN',
+    );
+    $intBounds = array(
+        'STRONGAUTH_BACKUPCODE_COUNT'   => array(1, 50),
+        'STRONGAUTH_LOCKOUT_MAX_FAILED' => array(1, 50),
+        'STRONGAUTH_LOCKOUT_DURATION'   => array(60, 86400),
+    );
+    $notSaved = array();
     foreach ($fields as $name) {
         $val = GETPOST($name, 'alphanohtml');
+        // "NAME[]=x" makes GETPOST() return the raw array (its sanitizers skip
+        // arrays): it would reach trim() as a TypeError, or be cast to the
+        // string "Array" and stored as the setting.
+        if (!is_string($val)) {
+            $notSaved[] = $name;
+            continue;
+        }
+        if (in_array($name, $switchFields, true)) {
+            $val = GETPOST($name, 'aZ09');
+            if ($val !== '0' && $val !== '1') {
+                continue;
+            }
+        }
+        if (isset($intBounds[$name])) {
+            // Not a number: leave the setting untouched (a 0 would otherwise
+            // be raised to the lower bound and change the policy).
+            if (!preg_match('/^[0-9]{1,9}$/', trim($val))) {
+                continue;
+            }
+            $val = (string) max($intBounds[$name][0], min($intBounds[$name][1], (int) $val));
+        }
         if ($name === 'STRONGAUTH_INTERNAL_DOMAINS') {
             // dol_strtolower is UTF-8 safe — strtolower() mangles multi-byte chars.
             $val = dol_strtolower(trim($val));
         }
-        if ($name === 'STRONGAUTH_BACKUPCODE_COUNT') {
-            $val = max(1, min(50, (int) $val));
+        if (dolibarr_set_const($db, $name, (string) $val, 'chaine', 0, '', $conf->entity) != 1) {
+            $notSaved[] = $name;
         }
-        if ($name === 'STRONGAUTH_LOCKOUT_MAX_FAILED') {
-            $val = max(1, min(50, (int) $val));
-        }
-        if ($name === 'STRONGAUTH_LOCKOUT_DURATION') {
-            $val = max(60, min(86400, (int) $val));
-        }
-        dolibarr_set_const($db, $name, (string) $val, 'chaine', 0, '', $conf->entity);
     }
-    setEventMessage($langs->trans('StrongAuthSetupSaved'));
+    if (!empty($notSaved)) {
+        dol_syslog('strongauth setup: settings not saved: '.implode(', ', $notSaved), LOG_ERR);
+        setEventMessage($langs->trans('StrongAuthSetupSaveFailed', implode(', ', $notSaved)), 'errors');
+    } else {
+        setEventMessage($langs->trans('StrongAuthSetupSaved'));
+    }
     header('Location: '.$_SERVER['PHP_SELF']);
     exit;
 }
@@ -122,13 +155,21 @@ if ($action === 'rotate_key' && !empty($user->rights->strongauth->reset)) {
         accessforbidden('CSRF check failed');
     }
     try {
-        $result = StrongAuth_Crypto::rotateKey($db, $conf->entity);
-        $msg = $langs->trans('StrongAuthKeyRotated', $result['rows'], $result['new_key']);
+        $result = StrongAuth_Crypto::rotateKey($db);
+        // Event messages are rendered as HTML as-is (core does not escape them):
+        // only pass values that are safe by construction, or escape them here.
+        $msg = $langs->trans('StrongAuthKeyRotated', $result['new_key'], (int) $result['rows'], (int) $result['idp_rows']);
         setEventMessage($msg, 'warnings');
+        if ((int) $result['skipped'] > 0) {
+            setEventMessage($langs->trans('StrongAuthKeyRotatedSkipped', (int) $result['skipped']), 'errors');
+        }
         StrongAuth_Audit::log($db, $user->id, null,
-            StrongAuth_Audit::EVENT_KEY_ROTATE, 'totp', 'rows='.$result['rows']);
+            StrongAuth_Audit::EVENT_KEY_ROTATE, 'totp',
+            'rows='.(int) $result['rows'].';idp_rows='.(int) $result['idp_rows'].';skipped='.(int) $result['skipped']);
     } catch (Throwable $e) {
-        setEventMessage($langs->trans('StrongAuthKeyRotateFailed').': '.$e->getMessage(), 'errors');
+        dol_syslog('strongauth rotate_key failed: '.$e->getMessage(), LOG_ERR);
+        // Admin-only screen (right "reset"): the reason is needed to act on it, escaped before display.
+        setEventMessage(dol_escape_htmltag($langs->trans('StrongAuthKeyRotateFailed').' '.$e->getMessage()), 'errors');
     }
     header('Location: '.$_SERVER['PHP_SELF']);
     exit;
@@ -159,7 +200,10 @@ if ($action === 'enable_sso_authmode' && !empty($user->rights->strongauth->reset
                     }
                 }
                 $newLine = "\$dolibarr_main_authentication='".implode(',', $modes)."';";
-                $backup = $confFile.'.backup-'.date('YmdHis');
+                // The copy keeps a .php suffix on purpose: requested over HTTP
+                // it is executed (and prints nothing) instead of being served
+                // as text with the database credentials in it.
+                $backup = $confFile.'.backup-'.date('YmdHis').'.php';
                 if (!copy($confFile, $backup)) {
                     setEventMessage($langs->trans('StrongAuthAuthModeBackupFailed'), 'errors');
                 } else {
@@ -183,11 +227,23 @@ if ($action === 'enable_sso_authmode' && !empty($user->rights->strongauth->reset
             }
         } else {
             // No declaration line found — append one.
-            if (copy($confFile, $confFile.'.backup-'.date('YmdHis'))) {
-                file_put_contents($confFile, $content."\n".$newLine."\n");
+            $backup = $confFile.'.backup-'.date('YmdHis').'.php';
+            // The line is appended in the mode the file ends with: bare when it
+            // ends inside PHP code, wrapped in its own open tag when it ends
+            // after a close tag. (No literal close tag on these comment lines:
+            // it would end PHP mode here.)
+            $body = rtrim($content);
+            $lastOpen = strripos($body, '<?');
+            $lastClose = strripos($body, '?>');
+            $inPhp = $lastOpen !== false && ($lastClose === false || $lastOpen > $lastClose);
+            $appended = $body.($inPhp ? "\n" : "\n<?php\n").$newLine."\n";
+            if (!copy($confFile, $backup)) {
+                setEventMessage($langs->trans('StrongAuthAuthModeBackupFailed'), 'errors');
+            } elseif (file_put_contents($confFile, $appended) !== false) {
                 setEventMessage($langs->trans('StrongAuthAuthModeEnabled'));
             } else {
-                setEventMessage($langs->trans('StrongAuthAuthModeBackupFailed'), 'errors');
+                copy($backup, $confFile);   // restore on write failure
+                setEventMessage($langs->trans('StrongAuthAuthModeWriteFailed'), 'errors');
             }
         }
     }
@@ -223,24 +279,50 @@ if (!empty($missingTables)) {
 // Multicompany coverage: hooks and the SSO login function only load for
 // entities where the module is ENABLED. An entity without StrongAuth has NO
 // 2FA at all — enumerate llx_entity and flag any that are missing.
+// Entity labels are typed by administrators: escape them before they go
+// into the page.
 $entityRes = $db->query("SELECT rowid, label FROM ".MAIN_DB_PREFIX."entity ORDER BY rowid");
+$entities = array();
+$enabledEntities = array();
+$coverageKnown = false;
 if ($entityRes) {
-    $missingEntities = array();
     while ($eobj = $db->fetch_object($entityRes)) {
-        $enabledRes = $db->query(
-            "SELECT COUNT(*) AS c FROM ".MAIN_DB_PREFIX."const"
-            . " WHERE name = 'MAIN_MODULE_STRONGAUTH'"
-            . " AND entity IN (0, ".(int) $eobj->rowid.")"
-            . " AND value = '1'"
-        );
-        $erow = $db->fetch_object($enabledRes);
-        if (!$erow || (int) $erow->c === 0) {
-            $missingEntities[] = ($eobj->label !== '' ? $eobj->label : 'entity '.$eobj->rowid);
+        $entities[(int) $eobj->rowid] = dol_escape_htmltag((string) $eobj->label);
+    }
+    $db->free($entityRes);
+
+    // ONE query for all companies (never one per entity). A company is covered
+    // when the flag is on for itself or for entity 0. The columns go through
+    // $db->encrypt() like the core const helpers: they are ciphered on sites
+    // with database encryption enabled, where a plain comparison never matches.
+    $enabledRes = $db->query(
+        "SELECT DISTINCT entity FROM ".MAIN_DB_PREFIX."const"
+        . " WHERE name = ".$db->encrypt('MAIN_MODULE_STRONGAUTH')
+        . " AND value = ".$db->encrypt('1')
+        . " AND entity IN (0, ".implode(', ', array_keys($entities)).")"
+    );
+    if ($enabledRes) {
+        while ($erow = $db->fetch_object($enabledRes)) {
+            $enabledEntities[(int) $erow->entity] = true;
+        }
+        $db->free($enabledRes);
+        $coverageKnown = true;
+    }
+}
+
+if ($coverageKnown) {
+    $missingEntities = array();
+    foreach ($entities as $rowid => $label) {
+        if (empty($enabledEntities[0]) && empty($enabledEntities[$rowid])) {
+            $missingEntities[] = $label !== '' ? $label : 'entity '.$rowid;
         }
     }
     if (!empty($missingEntities)) {
         $warnings[] = $langs->trans('StrongAuthWarnEntitiesMissing', implode(', ', $missingEntities));
     }
+} else {
+    // Unknown is not "missing": say the check failed instead of blaming every company.
+    $warnings[] = $langs->trans('StrongAuthWarnEntityCheckFailed');
 }
 
 // Internal domains without a working IdP: password logins for internal users
@@ -251,7 +333,7 @@ if (trim((string) getDolGlobalString('STRONGAUTH_INTERNAL_DOMAINS')) !== '') {
         "SELECT COUNT(*) AS c FROM ".MAIN_DB_PREFIX."strongauth_idp_config"
         . " WHERE enabled = 1 AND entity = ".(int) $conf->entity
     );
-    $idpRow = $db->fetch_object($idpRes);
+    $idpRow = ($idpRes ? $db->fetch_object($idpRes) : false);
     if (!$idpRow || (int) $idpRow->c === 0) {
         $warnings[] = $langs->trans('StrongAuthWarnInternalNoIdp');
     }
@@ -265,7 +347,7 @@ if (!empty($warnings)) {
 
 // One-click schema repair shown only while tables are missing.
 if (!empty($missingTables) && !empty($user->rights->strongauth->reset)) {
-    print '<form method="POST" action="'.$_SERVER['PHP_SELF'].'" style="margin-bottom:10px;">';
+    print '<form method="POST" action="'.dol_escape_htmltag($_SERVER['PHP_SELF']).'" style="margin-bottom:10px;">';
     print '<input type="hidden" name="token" value="'.newToken().'">';
     print '<input type="hidden" name="action" value="create_tables">';
     print '<input type="submit" class="button" value="'.dol_escape_htmltag($langs->trans('StrongAuthCreateTablesButton')).'">';
@@ -276,7 +358,7 @@ if (!empty($missingTables) && !empty($user->rights->strongauth->reset)) {
 // from the filesystem; the button rewrites it with a timestamped backup).
 if (strpos((string) $conf->file->main_authentication, 'strongauth_sso') === false
     && !empty($user->rights->strongauth->reset)) {
-    print '<form method="POST" action="'.$_SERVER['PHP_SELF'].'" style="margin-bottom:10px;">';
+    print '<form method="POST" action="'.dol_escape_htmltag($_SERVER['PHP_SELF']).'" style="margin-bottom:10px;">';
     print '<input type="hidden" name="token" value="'.newToken().'">';
     print '<input type="hidden" name="action" value="enable_sso_authmode">';
     print '<input type="submit" class="button" value="'.dol_escape_htmltag($langs->trans('StrongAuthAuthModeButton')).'"';
@@ -293,7 +375,7 @@ $h++;
 
 print dol_get_fiche_head($head, 'settings', $title, -1, 'fa-shield-halved@strongauth');
 
-print '<form method="POST" action="'.$_SERVER['PHP_SELF'].'">';
+print '<form method="POST" action="'.dol_escape_htmltag($_SERVER['PHP_SELF']).'">';
 print '<input type="hidden" name="token" value="'.newToken().'">';
 print '<input type="hidden" name="action" value="update">';
 print '<table class="noborder centpercent">';
@@ -388,7 +470,7 @@ print '<td><a class="button" href="'.STRONGAUTH_MODULE_URL_ROOT.'/views/audit_lo
 
 if (!empty($user->rights->strongauth->reset)) {
     print '<tr class="oddeven"><td>'.$langs->trans('StrongAuthRotateKey').'</td>';
-    print '<td><form method="POST" action="'.$_SERVER['PHP_SELF'].'" style="display:inline">';
+    print '<td><form method="POST" action="'.dol_escape_htmltag($_SERVER['PHP_SELF']).'" style="display:inline">';
     print '<input type="hidden" name="action" value="rotate_key">';
     print '<input type="hidden" name="token" value="'.newToken().'">';
     print '<input type="submit" class="button" value="'.$langs->trans('StrongAuthRotateKeyButton').'"';

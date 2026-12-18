@@ -1,5 +1,106 @@
 StrongAuth ChangeLog
 
+1.0.6 — 2026-12-18
+  Full security review: UTC time handling, TOTP replay, login-flow hardening
+  (1.0.5 / r9 was never deployed; its changes ship here.)
+
+  Time
+  * FIXED: every DATETIME the module wrote went through $db->idate(gmdate()),
+    which formats in the SERVER timezone, while the readers parsed the value
+    as UTC (or the reverse). On a non-UTC host this skewed the SSO challenge
+    TTL, the lockout expiry, the device-trust expiry and the audit display.
+    Writes now go through StrongAuth_Time::sqlNow() (true UTC). Reads use
+    StrongAuth_Time::sqlToTs() for deadlines and eventTs() for event columns;
+    both recognise rows written before the switch through the constant
+    STRONGAUTH_TIME_CUTOVER ("<unix timestamp>:<server UTC offset in
+    seconds>", entity 0, written once on the first request). No batch
+    migration is run: old rows keep their old meaning.
+    Known limits: a DST change inside the pre-switch period is off by one
+    hour; if the first request after deployment is a refused login, the
+    constant write is rolled back with the login transaction and is simply
+    rewritten on the next request.
+
+  TOTP
+  * FIXED: replay protection accepted a code that had just been used. The
+    window is now derived from the slice arithmetic (the code of slice c is
+    accepted from c-1 to c+1, so two sign-ins at most two slices apart may
+    show the same code), the "last used" stamp is claimed with a
+    compare-and-set, and a claim that cannot be recorded fails closed. A
+    refused replay shows "code already used" and is not counted as a wrong
+    code. Consequence: a legitimate user who signs in twice within 60-90 s
+    must wait for the next code.
+
+  Login flow
+  * FIXED: an exception raised after the password was accepted left an
+    authenticated session behind (fail-open). The session is now discarded
+    before the refusal, in one place only.
+  * FIXED: the "2FA passed" marker and a trusted device skipped the forced
+    first enrollment.
+  * FIXED: re-enrollment disabled the existing TOTP before the new secret
+    was confirmed; disabling TOTP or enrolling a new secret now revokes
+    device trust and clears the lockout.
+  * FIXED: device trust was not revoked across entities, and its return
+    value was not the number of revoked rows.
+  * FIXED: with a lockout threshold of 1 the first failure did not lock the
+    account.
+  * FIXED: the forced-enrollment wizard did not load the rights of a resumed
+    session; the WebAuthn JSON endpoint accepted a disabled session user and
+    ran in the default entity instead of the pending one.
+  * FIXED: a "?>" inside a comment of admin/setup.php ended the PHP block.
+  * NEW: a wrong password on the management page now delays the next attempt.
+
+  SSO / WebAuthn / data
+  * FIXED: an OIDC callback with a replayed or expired state could be
+    consumed twice; the challenge is now consumed once only.
+  * FIXED: a user could accumulate several live WebAuthn challenges; there is
+    now one per user and purpose.
+  * FIXED: a WebAuthn credential id could be reassigned to another account
+    when the owning row had a different user or entity.
+  * FIXED: backup codes were inserted one statement per code; one INSERT now
+    carries all rows and rolls back as a whole.
+  * FIXED: several SELECT results were never freed.
+  * NEW: an internal-domain address is validated (one "@", no quoted local
+    part, no space, no sub-domain or suffix match) before it is treated as
+    internal.
+
+  Input handling
+  * FIXED: GETPOST() returns the raw value and its sanitizers skip arrays,
+    so a parameter sent as "name[]=x" reached typed string parameters, trim(),
+    the audit row or the session. provider / login_hint / state / code on the
+    two anonymous SSO endpoints, username in the login hook, the settings of
+    admin/setup.php and op on the management page are now taken as strings
+    only (400 / refused instead of a TypeError or a stored "Array").
+
+  * STRONGAUTH_CODE_REV = 2026-12-18-r10.
+
+1.0.5 — 2026-12-17 (never deployed; superseded by 1.0.6)
+  Key rotation covers all entities and all encrypted payloads; clear SSO state errors
+  * FIXED: rotateKey() wrote the new master key into the entity the setup page
+    was opened in instead of entity 0, and re-encrypted only that entity's
+    TOTP rows. After a rotation the shared-key invariant broke — the other
+    entities still had rows encrypted with the OLD key while their constant
+    now resolved to the NEW one, so their TOTP secrets stopped decrypting —
+    and the entity-scoped key row shadowed the shared one for that entity.
+    Rotation now (a) re-encrypts the TOTP secrets of EVERY entity, (b) also
+    re-encrypts the SSO provider secrets (client_secret_enc /
+    private_key_enc), which use the same master key and were silently left
+    stale, and (c) purges any per-entity leftover key rows before writing
+    the new key at entity 0.
+  * FIXED: the SSO callback answered a blanket "invalid or expired state"
+    for three different causes. Challenge consumption now distinguishes a
+    replay (browser refresh / back button) from an expired request, and
+    both are shown on the error page in the UI language (new keys
+    StrongAuthSsoStateInvalid / Replayed / Expired). The 10-minute TTL is
+    computed with an explicit UTC parse: created_at is stored as a UTC
+    string (gmdate), but a bare strtotime() read it in the server timezone,
+    so on a non-UTC host the TTL was skewed by the UTC offset. This was a
+    latent bug on non-UTC hosts, not the demonstrated cause of the
+    production error; 1.0.6 completes the fix on the write side.
+  * The rotation confirm / summary messages now state what is really
+    re-encrypted (TOTP + SSO provider secrets, all companies) and report
+    both row counts; the audit note carries rows and idp_rows.
+  * STRONGAUTH_CODE_REV = 2026-12-17-r9.
+
 1.0.4 — 2026-12-17
   multicompany: selecting a company on the login page now really switches the IdP
   * FIXED: choosing another company in the multicompany combobox did not
